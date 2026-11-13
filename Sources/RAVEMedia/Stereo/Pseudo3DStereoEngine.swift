@@ -209,6 +209,14 @@ public final class Pseudo3DStereoEngine {
     /// to the system. A host states it with `UIWindow.avDisplayManager`.
     public private(set) var displayCriteria: AVDisplayCriteria?
     @ObservationIgnored private var displayCriteriaTask: Task<Void, Never>?
+    /// The decoded frames' format (colour tags and HDR static metadata),
+    /// from the pump. An HLS item describes no format for its tracks, and
+    /// criteria stated with a plain one say nothing of HDR, which is what
+    /// makes visionOS dim an HDR picture once it plays.
+    @ObservationIgnored private var frameFormat: CMVideoFormatDescription?
+    /// The criteria in force were built without a format of the track's or
+    /// the frames' own, so they are worth restating once the frames say.
+    @ObservationIgnored private var criteriaLackFormat = false
     /// The pump's source doubles the frames (Smooth Motion): a host's
     /// readout says "24 → 48 fps".
     public private(set) var showsDoubledFrames = false
@@ -1065,6 +1073,7 @@ public final class Pseudo3DStereoEngine {
         showsDoubledFrames = frameSource is InterpolatingFrameSource
         doublingLimit = (frameSource as? InterpolatingFrameSource)?.highestSourceFrameRate
         doublesFastSource = false
+        frameFormat = nil
         updateDisplayCriteria(item: item)
         let startPump: (PumpDepthSource?) -> Void = { [weak self] depthSource in
             guard let self else { return }
@@ -1191,6 +1200,7 @@ public final class Pseudo3DStereoEngine {
     private func updateDisplayCriteria(item: AVPlayerItem) {
         displayCriteriaTask?.cancel()
         displayCriteria = nil
+        criteriaLackFormat = false
         let speed = Double(startRate)
         // The fields' own rate, when they say: HLS measures 23.976 as ~24.
         let hint = sharedFields?.frameRate
@@ -1204,8 +1214,9 @@ public final class Pseudo3DStereoEngine {
             var agreeing: (rate: Double, count: Int)?
             for _ in 0 ..< 30 {
                 guard let item, !Task.isCancelled else { return }
-                if let (criteria, hertz, source, measured) = await Self.criteria(
-                    for: item, rateHint: hint, doublingLimit: doublingLimit, speed: speed) {
+                if let (criteria, hertz, source, measured, plain) = await Self.criteria(
+                    for: item, rateHint: hint, doublingLimit: doublingLimit, speed: speed,
+                    frameFormat: self?.frameFormat) {
                     if measured {
                         agreeing = agreeing?.rate == hertz ? (hertz, agreeing!.count + 1) : (hertz, 1)
                         guard agreeing!.count >= 3 else {
@@ -1215,6 +1226,7 @@ public final class Pseudo3DStereoEngine {
                     }
                     guard !Task.isCancelled, let self else { return }
                     self.displayCriteria = criteria
+                    self.criteriaLackFormat = plain
                     let doubles = doublingLimit.map { source < $0 } ?? false
                     let fast = doubles && source > InterpolatingFrameSource.maxSourceFrameRate
                     if fast != self.doublesFastSource {
@@ -1233,7 +1245,8 @@ public final class Pseudo3DStereoEngine {
     /// The criteria, the rate shown, the source's (snapped) rate, and
     /// whether that was measured rather than stated.
     private static func criteria(for item: AVPlayerItem, rateHint: Double?, doublingLimit: Double?,
-                                 speed: Double) async -> (AVDisplayCriteria, Double, Double, measured: Bool)? {
+                                 speed: Double, frameFormat: CMVideoFormatDescription?
+    ) async -> (AVDisplayCriteria, Double, Double, measured: Bool, plain: Bool)? {
         guard let track = item.tracks.first(where: { $0.assetTrack?.mediaType == .video }) else { return nil }
         var rate = 0.0
         var format: CMFormatDescription?
@@ -1260,9 +1273,13 @@ public final class Pseudo3DStereoEngine {
         // A source too fast to double passes through as it came.
         let doubles = doublingLimit.map { snapped < $0 } ?? false
         let shown = PlaybackFrameRate.shown(source: snapped, doubled: doubles, speed: speed)
+        var plain = false
+        if format == nil { format = frameFormat }
         if format == nil {
-            // HLS describes no format for its tracks: a plain one of the
-            // picture's size (the rate is what this states).
+            // HLS describes no format for its tracks, and no frame has said
+            // yet: a plain one of the picture's size (the rate is what this
+            // states), restated once the frames' format is known.
+            plain = true
             let size = item.presentationSize
             guard size.width > 0, size.height > 0 else { return nil }
             var plain: CMVideoFormatDescription?
@@ -1272,7 +1289,7 @@ public final class Pseudo3DStereoEngine {
             format = plain
         }
         guard let format else { return nil }
-        return (AVDisplayCriteria(refreshRate: Float(shown), formatDescription: format), shown, snapped, measured)
+        return (AVDisplayCriteria(refreshRate: Float(shown), formatDescription: format), shown, snapped, measured, plain)
     }
 
     /// Wires a new pump's callbacks to this engine and starts it.
@@ -1312,6 +1329,17 @@ public final class Pseudo3DStereoEngine {
         pump.onPerformance = performanceForwarder()
         pump.onFrameSignal = { [weak self] signal in
             Task { @MainActor in self?.onFrameSignal?(signal) }
+        }
+        pump.onFrameFormat = { [weak self] format in
+            Task { @MainActor in
+                guard let self else { return }
+                self.frameFormat = format
+                // Criteria already stated without a format said nothing of
+                // HDR; state them again with the frames' own.
+                if self.criteriaLackFormat, let item = self.player?.currentItem {
+                    self.updateDisplayCriteria(item: item)
+                }
+            }
         }
         pump.onUnshowablePicture = unshowablePictureForwarder()
         pump.onProcessingBuffering = { [weak self, weak pump] held in
@@ -1522,6 +1550,8 @@ public final class Pseudo3DStereoEngine {
     public func cleanup() {
         displayCriteriaTask?.cancel()
         displayCriteria = nil
+        frameFormat = nil
+        criteriaLackFormat = false
         sizeSubscription?.cancel()
         sizeSubscription = nil
         refitBurstTask?.cancel()
