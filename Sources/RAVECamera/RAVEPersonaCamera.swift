@@ -73,6 +73,7 @@ public final class RAVEPersonaCamera: NSObject, @unchecked Sendable {
     /// system default and what was found is logged. On visionOS this is one
     /// entry — "Front Camera" — and "Mirror My View" is deliberately absent:
     /// it is not a capture device at all, only a ReplayKit broadcast source.
+    @available(visionOS 2.1, *)
     public static func availableCameras() -> [AVCaptureDevice] {
         let discovery = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.builtInWideAngleCamera],

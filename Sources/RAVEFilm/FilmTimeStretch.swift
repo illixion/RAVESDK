@@ -29,7 +29,7 @@ import Foundation
 import Synchronization
 
 // Synchronization.Atomic; the package floor stays at macOS 14.
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 final class FilmTimeStretch: @unchecked Sendable {
     /// Output frames from one grain to the next; a grain is twice as long.
     let hop: Int

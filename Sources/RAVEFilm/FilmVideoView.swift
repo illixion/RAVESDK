@@ -123,6 +123,7 @@ public struct FilmVideoView: View {
     }
 }
 #else
+@available(tvOS 26.0, *)
 public struct FilmVideoView: UIViewRepresentable {
     let player: FilmVideoPlayer
 

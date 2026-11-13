@@ -100,11 +100,22 @@ public struct RAVEChromeBar<Content: View>: View {
         .font(.title3)
         .padding(.horizontal, RAVEChromeMetrics.horizontalPadding)
         .padding(.vertical, RAVEChromeMetrics.verticalPadding)
-        .glassEffect(in: .capsule)
+        .modifier(ChromeCapsule())
         .contentShape(.capsule)
         // Deliberately empty: claims the tap so it never reaches the content
         // below. Buttons inside still win over this gesture.
         .onTapGesture {}
+    }
+}
+
+/// Liquid Glass from iOS and tvOS 26; the bar material before it.
+private struct ChromeCapsule: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, tvOS 26.0, *) {
+            content.glassEffect(in: .capsule)
+        } else {
+            content.background(.regularMaterial, in: .capsule)
+        }
     }
 }
 

@@ -195,7 +195,7 @@ public final class RAVEPersonaCameraFeed: RAVECameraFeed, @unchecked Sendable {
 
     private func run() {
         guard !ended else { return }
-        guard let device = RAVEPersonaCamera.availableCameras().first else {
+        guard #available(visionOS 2.1, *), let device = RAVEPersonaCamera.availableCameras().first else {
             finish("no camera available")
             return
         }

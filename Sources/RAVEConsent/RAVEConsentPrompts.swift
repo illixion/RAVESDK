@@ -35,8 +35,8 @@ struct RAVEConsentPrompts: ViewModifier {
 
 /// The scene the questions appear in. A single `Window`, so a question never
 /// opens a second copy; that scene type's launch and restoration behaviour
-/// needs macOS 15 (visionOS 26 is the package's floor already).
-@available(macOS 15.0, *)
+/// needs macOS 15 and visionOS 26.
+@available(macOS 15.0, visionOS 26.0, *)
 public struct RAVEConsentWindow: Scene {
     private let title: String
 

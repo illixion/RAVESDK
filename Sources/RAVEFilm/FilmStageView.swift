@@ -77,7 +77,7 @@ public enum FilmListenerDistance: Equatable, Sendable {
 /// and what a host mounts under its own entity when the room lives in a shared immersive space
 /// (Nexus), where a `RealityView` of its own can't go. Call `start()` once the room is in a scene
 /// and `stop()` when it leaves; `stop()` takes the generators down too.
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 @MainActor
 public final class FilmStage {
     /// The room: one entity per Atmos element, positioned in the listener's frame. Put it in
@@ -306,7 +306,7 @@ public final class FilmStage {
     }
 }
 
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 public struct FilmStageView: View {
     @State private var stage: FilmStage
     /// visionOS: where the listener sits in front of the window.

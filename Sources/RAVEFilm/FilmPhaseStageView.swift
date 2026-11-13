@@ -41,8 +41,9 @@ import os
 import RAVESpatialAudio
 import SwiftUI
 
-// Synchronization.Atomic and PHASE pull streams; the package floor stays at macOS 14.
-@available(macOS 15.0, *)
+// Synchronization.Atomic and PHASE pull streams (and head tracking, visionOS 26); the
+// package floor stays at macOS 14.
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, visionOS 26.0, *)
 public struct FilmPhaseStageView: View {
     let player: FilmPlayer
     var headTracking: Bool

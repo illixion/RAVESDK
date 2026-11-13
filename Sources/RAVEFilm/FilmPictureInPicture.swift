@@ -21,7 +21,7 @@ import CoreMedia
 import DebugLog
 import Observation
 
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 @MainActor
 @Observable
 public final class FilmPictureInPicture: NSObject {
@@ -97,7 +97,7 @@ public final class FilmPictureInPicture: NSObject {
     }
 }
 
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 extension FilmPictureInPicture: AVPictureInPictureSampleBufferPlaybackDelegate {
     nonisolated public func pictureInPictureController(_ controller: AVPictureInPictureController, setPlaying playing: Bool) {
         MainActor.assumeIsolated { playing ? player.play() : player.pause() }
@@ -129,7 +129,7 @@ extension FilmPictureInPicture: AVPictureInPictureSampleBufferPlaybackDelegate {
     }
 }
 
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 extension FilmPictureInPicture: AVPictureInPictureControllerDelegate {
     nonisolated public func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
         MainActor.assumeIsolated {

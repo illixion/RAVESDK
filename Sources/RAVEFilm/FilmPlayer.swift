@@ -32,7 +32,7 @@ import simd
 
 @MainActor
 // Synchronization.Atomic; the package floor stays at macOS 14.
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 @Observable
 public final class FilmPlayer {
     public let video = FilmVideoPlayer()

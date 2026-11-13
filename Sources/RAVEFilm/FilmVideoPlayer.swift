@@ -54,6 +54,8 @@ import RealityKit
 import os
 import RAVEMedia
 
+// RealityKit, which it uses on tvOS, arrived there with 26.
+@available(tvOS 26.0, *)
 @MainActor
 @Observable
 public final class FilmVideoPlayer {
@@ -161,7 +163,7 @@ public final class FilmVideoPlayer {
         displayLayer.videoGravity = .resizeAspect
         // A layer's dynamic range defaults to .standard, which tone-maps HDR10
         // and Dolby Vision frames down to SDR on macOS and iOS.
-        if #available(macOS 26, iOS 26, *) {
+        if #available(macOS 26, iOS 26, tvOS 26, *) {
             displayLayer.preferredDynamicRange = .high
         }
         displayLayer.preventsDisplaySleepDuringVideoPlayback = true

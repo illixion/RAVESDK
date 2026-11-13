@@ -55,7 +55,7 @@ public enum FilmRoomSource: String, Codable, CaseIterable, Sendable {
 }
 
 // Synchronization; the package floor stays at macOS 14.
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 public final class FilmRoomReverb: @unchecked Sendable {
     public static let outputCount = 4
     /// Where each output plays, in DAMF room coordinates (x −1 left…+1
@@ -269,7 +269,7 @@ public final class FilmRoomReverb: @unchecked Sendable {
 // MARK: - The tank
 
 /// The reverb's state. Not thread-safe: `FilmRoomReverb` holds it under a lock.
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 final class FilmReverbTank: @unchecked Sendable {
     struct Room {
         /// Seconds for the late tail to fall 60 dB.

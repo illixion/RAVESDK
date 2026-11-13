@@ -63,7 +63,7 @@ public enum RAVEMediaPolicy {
                 return storage.headLockedSound != newValue
             }
             #if os(visionOS)
-            if changed { RAVESpatialAudioPlayers.refreshSurroundAnchoring() }
+            if changed, #available(visionOS 26.0, *) { RAVESpatialAudioPlayers.refreshSurroundAnchoring() }
             #endif
         }
     }

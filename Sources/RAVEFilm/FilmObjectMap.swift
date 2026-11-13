@@ -19,7 +19,7 @@
 import SwiftUI
 
 // FilmPlayer's Synchronization.Atomic; the package floor stays at macOS 14.
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 public struct FilmObjectMap: View {
     public enum Projection: Sendable { case top, front }
 
@@ -86,7 +86,7 @@ public struct FilmObjectMap: View {
 
 /// Both projections side by side, with how many objects are overhead and
 /// audible right now.
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 public struct FilmObjectMapPanel: View {
     let player: FilmPlayer
 

@@ -174,7 +174,9 @@ public final class RAVEAppsBesideSpace {
 }
 
 /// The window `RAVEAppsBesideSpace.trigger()` flashes open: small, near the
-/// wearer, gone in a moment. Never opens at launch or on restore.
+/// wearer, gone in a moment. Never opens at launch or on restore, which needs
+/// visionOS 26.
+@available(visionOS 26.0, *)
 public struct RAVEAppsBesideTriggerWindow: Scene {
     let controller: RAVEAppsBesideSpace
     let title: LocalizedStringKey

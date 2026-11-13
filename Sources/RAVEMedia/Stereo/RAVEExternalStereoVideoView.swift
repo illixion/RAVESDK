@@ -20,6 +20,7 @@ import SwiftUI
 ///
 /// `speed` is the host clock's playback speed: the pump ticks faster with it
 /// so a faster speed shows more frames a second (60 fps at 2×, 120).
+@available(visionOS 26.0, *)
 public struct RAVEExternalStereoVideoView: View {
     private let source: any PumpFrameSource
     private let settings: Pseudo3DSettings

@@ -130,6 +130,8 @@ public enum Pseudo3DFailure: Sendable, Equatable {
 // MARK: - Engine (main-actor: SwiftUI + transport only)
 
 @MainActor
+// Vergence's stereo pump and the spatial audio experience need visionOS 26.
+@available(visionOS 26.0, *)
 @Observable
 public final class Pseudo3DStereoEngine {
     // Presentation

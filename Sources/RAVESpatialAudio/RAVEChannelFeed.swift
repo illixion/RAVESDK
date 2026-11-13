@@ -119,7 +119,7 @@ public struct RAVEStreamTimeline: Sendable, Equatable {
 /// Live multichannel PCM in, one host-aligned pull render handler per
 /// channel out.
 // Synchronization.Mutex; the package floor stays at macOS 14.
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)
 public final class RAVEChannelFeed: @unchecked Sendable {
     public let channelCount: Int
     public let sampleRate: Double

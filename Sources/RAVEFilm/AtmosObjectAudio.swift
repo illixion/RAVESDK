@@ -148,7 +148,7 @@ public struct AtmosElementTrack: Sendable {
 /// frames for every channel, refilled by `AtmosSegmentStreamer` as the
 /// playhead moves.
 // Synchronization.Atomic; the package floor stays at macOS 14.
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 public final class AtmosObjectAudio: @unchecked Sendable {
     public final class Slot: @unchecked Sendable {
         /// Segment held, −1 while empty or being refilled. A writer stores
@@ -473,7 +473,7 @@ public final class AtmosObjectAudio: @unchecked Sendable {
 /// or two of film waits in memory for the price of a few slots, and a link
 /// that drops for a tunnel or a handover doesn't reach the sound.
 // Synchronization.Atomic; the package floor stays at macOS 14.
-@available(macOS 15.0, *)
+@available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 public final class AtmosSegmentStreamer: Sendable {
     public let audio: AtmosObjectAudio
     let client: any FilmAudioSource

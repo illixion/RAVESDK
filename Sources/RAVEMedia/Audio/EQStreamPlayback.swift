@@ -161,8 +161,10 @@ public final class EQStreamPlayback {
         if engine.isRunning {
             engine.setPitch(item.audioTimePitchAlgorithm)
             #if os(visionOS)
-            engine.setSpatial(experience: player.intendedSpatialAudioExperience,
-                              formats: item.allowedAudioSpatializationFormats)
+            if #available(visionOS 26.0, *) {
+                engine.setSpatial(experience: player.intendedSpatialAudioExperience,
+                                  formats: item.allowedAudioSpatializationFormats)
+            }
             #endif
         }
         return true
@@ -313,6 +315,7 @@ nonisolated final class EQStreamEngine: @unchecked Sendable {
         if renderer.audioTimePitchAlgorithm != algorithm { renderer.audioTimePitchAlgorithm = algorithm }
     }
     #if os(visionOS)
+    @available(visionOS 26.0, *)
     func setSpatial(experience: any SpatialAudioExperience, formats: AVAudioSpatializationFormats) {
         if renderer.allowedAudioSpatializationFormats != formats { renderer.allowedAudioSpatializationFormats = formats }
         if String(describing: synchronizer.intendedSpatialAudioExperience) != String(describing: experience) {

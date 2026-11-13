@@ -331,7 +331,9 @@ private struct ViewerHUDMount: UIViewRepresentable {
 }
 
 /// Declare this alongside the app's other immersive spaces. A system dismissal
-/// returns the live view to its source window as well.
+/// returns the live view to its source window as well. Coexisting with the
+/// system environment needs visionOS 26.
+@available(visionOS 26.0, *)
 public struct RAVEViewerHUDScene: SwiftUI.Scene {
     public init() {}
     public var body: some SwiftUI.Scene {

@@ -83,8 +83,9 @@ public enum RAVEReverbPreset: String, CaseIterable, Codable, Identifiable, Senda
 /// The stage. Build it, add every source, then `start()`; sources can't be
 /// added to a running stage (tear it down and build a new one instead).
 // Pull streams and automatic head tracking; the package floor stays at
-// macOS 14 for Longwave's Mac app.
-@available(macOS 15.0, *)
+// macOS 14 for Longwave's Mac app, iOS and tvOS 17 and visionOS 2 for
+// Apparition's older devices.
+@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 26.0, *)
 @MainActor
 public final class RAVEPhaseStage {
     public enum SourceKind: Sendable {

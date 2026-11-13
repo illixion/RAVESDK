@@ -214,7 +214,7 @@ public final class RAVEPersonaFaceTracker: @unchecked Sendable {
 
     private func runCamera(_ generation: Int) {
         guard lock.withLock({ self.generation == generation }) else { return }
-        guard let device = RAVEPersonaCamera.availableCameras().first else {
+        guard #available(visionOS 2.1, *), let device = RAVEPersonaCamera.availableCameras().first else {
             say(.failed("No camera (the simulator has no Persona: use a file)"))
             return
         }

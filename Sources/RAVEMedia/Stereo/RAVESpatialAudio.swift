@@ -15,6 +15,8 @@ import AVFoundation
 import CoreMedia
 import os
 
+// The spatial audio experience API needs visionOS 26.
+@available(visionOS 26.0, *)
 extension AVPlayerItem {
     /// Apply the spatial-audio policy. When a custom-rendered video has an
     /// owning scene, permit all channel layouts so its stereo and surround
@@ -38,6 +40,7 @@ extension AVPlayerItem {
     }
 }
 
+@available(visionOS 26.0, *)
 extension AVPlayer {
     /// Apply the spatial-audio policy at the player level, which is what
     /// actually governs visionOS window-anchored spatialization (the item's
@@ -129,6 +132,7 @@ extension AVPlayer {
 
 /// Every player the policy was applied to, weakly, so a change of
 /// `RAVEMediaPolicy.headLockedSound` reaches the ones playing.
+@available(visionOS 26.0, *)
 enum RAVESpatialAudioPlayers {
     private static let players = OSAllocatedUnfairLock(uncheckedState: NSHashTable<AVPlayer>.weakObjects())
     private static let sceneIdentifiers = OSAllocatedUnfairLock(uncheckedState: [ObjectIdentifier: String]())

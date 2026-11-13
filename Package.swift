@@ -25,7 +25,10 @@ let package = Package(
     // tvOS is a real target (Hypnos on Apple TV). What tvOS lacks is fenced
     // with `!os(tvOS)`: pointer-driven views (EQEditorView), the pasteboard,
     // and the open-a-window half of the window-session registry (openWindow capture) and its App Intent.
-    platforms: [.visionOS(.v26), .macOS(.v14), .iOS(.v26), .tvOS(.v26)],
+    // iOS and tvOS 17 and visionOS 2 so Apparition reaches older devices; every
+    // other app here targets 26, and code that needs newer says so with
+    // `@available` (as RAVEFilm does for macOS 15), so they see no difference.
+    platforms: [.visionOS(.v2), .macOS(.v14), .iOS(.v17), .tvOS(.v17)],
     products: [
         .library(name: "RAVENet", targets: ["RAVENet"]),
         .library(name: "RAVEUI", targets: ["RAVEUI"]),

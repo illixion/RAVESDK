@@ -62,10 +62,21 @@ names).
 
 ## Platform declaration
 
-`Package.swift` declares `[.visionOS(.v26), .macOS(.v14), .iOS(.v26), .tvOS(.v26)]`. visionOS is the
+`Package.swift` declares `[.visionOS(.v2), .macOS(.v14), .iOS(.v17), .tvOS(.v17)]`. visionOS is the
 product; macOS exists so `swift test` has a host to build for, and because `RAVEConsole`
 genuinely runs there (Longwave's Mac app uses it); iOS is declared because an omitted
 platform is not an excluded one — see the comment in `Package.swift`.
+
+**The iOS, tvOS and visionOS floors are low for Apparition** (2026-11-13), whose device app reaches
+iPhones stuck on iOS 18, older Apple TVs and headsets left on visionOS 2. Every other app here targets
+26 or later, so it sees no difference. Xcode builds a package at its *declared* floor whatever the
+app's, so every target here must build at 17 / 17 / 2. Code that needs newer says so with
+`@available` on the type, the way the macOS 15 marks already work (`RAVEFilm` and `RAVESpatialAudio`
+are iOS 18 for `Synchronization`, tvOS 26 for RealityKit; `RAVEPhaseStage`, `Pseudo3DStereoEngine`
+and the `Window` scenes with launch behaviour are visionOS 26), or `if #available` inside a body.
+**Check all three after any change:** `xcodebuild -scheme RAVESDK-Package -destination
+'generic/platform=visionOS'` (and `iOS`, `tvOS`). The two lab executables (`RAVEFilmLab`,
+`RAVEBrowserLab`) import AppKit and fail there whatever the floor; nothing else may.
 
 **tvOS is declared** (2026-09-24) for Hypnos on Apple TV, and every target builds there.
 What tvOS lacks is fenced with `#if !os(tvOS)`: pointer-driven views (`EQEditorView`), the
