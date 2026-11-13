@@ -97,9 +97,13 @@ let package = Package(
         // which is why nothing here reads the app's default library. (The
         // SwiftPM CLI ignores `.metal` altogether — see VergenceMetal.)
         .target(name: "RAVEMedia", dependencies: [
+            "RAVEMediaCore",
             .product(name: "DebugLog", package: "DebugTrace"),
             .product(name: "VergenceApple", package: "vergence"),
-        ]),
+        ],
+        // UIWindow.avDisplayManager (display criteria) is an AVKit category
+        // that autolinking drops; see RAVEFilm.
+        linkerSettings: [.linkedFramework("AVKit", .when(platforms: [.tvOS, .visionOS]))]),
         .testTarget(name: "RAVEMediaTests", dependencies: ["RAVEMedia"]),
         // The Persona camera as AVCapture delivers it, plus the realtime H.264
         // encoder and AVCC helpers every consumer of those frames needs. Its
