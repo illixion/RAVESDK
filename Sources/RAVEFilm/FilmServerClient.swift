@@ -163,6 +163,10 @@ public struct FilmServerClient: FilmStreamingAudioSource {
     /// When set, chooses each segment's encoding from what the link has
     /// carried ("Auto"), and `encoding` is not used.
     public var governor: FilmAudioGovernor?
+    /// Added to every request the server answers (never to a download's):
+    /// what the app tells the plugin about itself, such as the object-audio
+    /// formats it may play (`objectCodecs`).
+    public var extraQuery: [URLQueryItem] = []
     /// Audio requests, with a ceiling on the whole transfer: a link that
     /// takes a minute and a half over a segment is a failure to step down
     /// from, not a wait to sit through (a request can otherwise trickle on
@@ -472,7 +476,7 @@ public struct FilmServerClient: FilmStreamingAudioSource {
         if let offline {
             return try await offline.data(path: path, query: query)
         }
-        var request = URLRequest(url: requestURL(path, query: query))
+        var request = URLRequest(url: requestURL(path, query: query + extraQuery))
         request.setValue(Self.authorization(token), forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 60
         let timing = TransferTiming()
