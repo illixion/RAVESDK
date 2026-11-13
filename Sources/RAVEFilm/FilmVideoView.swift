@@ -18,7 +18,7 @@ import SwiftUI
 #if os(tvOS) || os(visionOS)
 import AVKit
 #endif
-#if os(visionOS)
+#if os(tvOS) || os(visionOS)
 import RAVEMedia
 #endif
 
@@ -91,34 +91,12 @@ public struct FilmVideoView: View {
         }
     }
 
-    private struct CriteriaHost: UIViewRepresentable {
+    /// States the picture's display criteria to the window while it is in it.
+    private struct CriteriaHost: View {
         let player: FilmVideoPlayer
 
-        func makeUIView(context: Context) -> CriteriaView { CriteriaView() }
-
-        func updateUIView(_ view: CriteriaView, context: Context) {
-            view.displayCriteria = player.displayCriteria
-        }
-    }
-
-    final class CriteriaView: UIView {
-        /// Stated to the window's display manager while the view is in it.
-        var displayCriteria: AVDisplayCriteria? {
-            didSet { applyDisplayCriteria() }
-        }
-        private weak var criteriaWindow: UIWindow?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            applyDisplayCriteria()
-        }
-
-        private func applyDisplayCriteria() {
-            if let criteriaWindow, criteriaWindow !== window {
-                criteriaWindow.avDisplayManager.preferredDisplayCriteria = nil
-            }
-            criteriaWindow = window
-            window?.avDisplayManager.preferredDisplayCriteria = displayCriteria
+        var body: some View {
+            RAVEDisplayCriteriaHost(criteria: player.displayCriteria)
         }
     }
 }
@@ -146,24 +124,13 @@ public struct FilmVideoView: UIViewRepresentable {
         #if os(tvOS)
         /// Stated to the window's display manager while the view is in it.
         var displayCriteria: AVDisplayCriteria? {
-            didSet { applyDisplayCriteria() }
+            didSet { criteriaStatement.update(displayCriteria, in: window) }
         }
-        private weak var criteriaWindow: UIWindow?
+        private let criteriaStatement = RAVEDisplayCriteriaStatement()
 
         override public func didMoveToWindow() {
             super.didMoveToWindow()
-            applyDisplayCriteria()
-        }
-
-        private func applyDisplayCriteria() {
-            if let criteriaWindow, criteriaWindow !== window {
-                criteriaWindow.avDisplayManager.preferredDisplayCriteria = nil
-            }
-            criteriaWindow = window
-            guard let window else { return }
-            window.avDisplayManager.preferredDisplayCriteria = displayCriteria
-            print("FilmVideoView: display criteria \(displayCriteria == nil ? "cleared" : "set"), "
-                + "matching enabled=\(window.avDisplayManager.isDisplayCriteriaMatchingEnabled)")
+            criteriaStatement.update(displayCriteria, in: window)
         }
         #endif
 

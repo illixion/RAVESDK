@@ -208,7 +208,7 @@ public final class Pseudo3DStereoEngine {
     /// the picture: twice the video's standard rate (48 fps on a 96 Hz
     /// display, not unevenly on 90), with the video's format. Nil while the
     /// picture is the source's own frames; the host then leaves the display
-    /// to the system. A host states it with `UIWindow.avDisplayManager`.
+    /// to the system. A host states it with `.raveDisplayCriteria(_:)`.
     public private(set) var displayCriteria: AVDisplayCriteria?
     @ObservationIgnored private var displayCriteriaTask: Task<Void, Never>?
     /// The decoded frames' format (colour tags and HDR static metadata),
