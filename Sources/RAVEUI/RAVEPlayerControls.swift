@@ -50,6 +50,28 @@ public struct RAVEPlayerControlState: Equatable, Sendable {
     }
 }
 
+/// Where playback is, read only by the timeline that draws it.
+///
+/// A host that passes the playhead in `RAVEPlayerControlState` renders the
+/// whole bar again with each report, and the strip then measures every way
+/// of filling its row again (`ViewThatFits`, six candidates). A video
+/// window's 30 reports a second held the Vision Pro's main thread at 98 %
+/// while the bar showed in the HUD (2026-11-14), and starved everything else
+/// drawn from it, the forearm remote included. Given a clock, the bar ignores
+/// `currentTime` and `bufferedUntil` and only the timeline reads the clock:
+/// as it changes for an `@Observable` clock, every `refresh` otherwise.
+public struct RAVEPlayerClock {
+    public var read: @MainActor () -> (time: Double, buffered: Double)
+    /// How often to read a clock SwiftUI can't observe (a CoreMedia
+    /// timebase); nil for one read from `@Observable` state.
+    public var refresh: Duration?
+
+    public init(refresh: Duration? = nil, read: @escaping @MainActor () -> (time: Double, buffered: Double)) {
+        self.read = read
+        self.refresh = refresh
+    }
+}
+
 /// Previous and next beside the transport, for a host playing through a
 /// list. A nil action shows its button disabled (the first or last item).
 public struct RAVEPlayerNavigation {
@@ -100,6 +122,8 @@ public enum RAVEPlayerControlsLayout: Sendable {
 /// that wants the strip as wide as its window frames it to that width.
 public struct RAVEPlayerControls<Accessories: View>: View {
     private let state: RAVEPlayerControlState
+    /// The playhead, when the host keeps it out of `state` (`RAVEPlayerClock`).
+    private let clock: RAVEPlayerClock?
     private let layout: RAVEPlayerControlsLayout
     private let onMenuChanged: (Bool) -> Void
     private let togglePlayback: () -> Void
@@ -133,7 +157,11 @@ public struct RAVEPlayerControls<Accessories: View>: View {
     @State private var showsMore = false
     @State private var showsVolume = false
 
-    public init(state: RAVEPlayerControlState, togglePlayback: @escaping () -> Void,
+    /// - Parameter clock: the playhead, read only by the timeline; while it is
+    ///   given, `state.currentTime` and `state.bufferedUntil` are ignored. Pass
+    ///   one for a playhead that moves many times a second (`RAVEPlayerClock`).
+    public init(state: RAVEPlayerControlState, clock: RAVEPlayerClock? = nil,
+                togglePlayback: @escaping () -> Void,
                 seek: @escaping (Double) -> Void, toggleMute: @escaping () -> Void,
                 onInteraction: @escaping () -> Void = {},
                 onScrubbingChanged: @escaping (Bool) -> Void = { _ in },
@@ -146,6 +174,7 @@ public struct RAVEPlayerControls<Accessories: View>: View {
                 volumeAccessory: AnyView? = nil,
                 @ViewBuilder accessories: () -> Accessories) {
         self.state = state
+        self.clock = clock
         self.layout = layout
         self.onMenuChanged = onMenuChanged
         self.togglePlayback = togglePlayback
@@ -577,11 +606,116 @@ public struct RAVEPlayerControls<Accessories: View>: View {
         timelineRow(showsRemaining: false).padding(.horizontal, 12)
     }
 
+    /// Position, scrubber, and the duration, or on the strip the time left:
+    /// its own view, so the playhead re-renders only it (`RAVEPlayerClock`).
+    private func timelineRow(showsRemaining: Bool) -> some View {
+        PlayerTimelineRow(state: state, clock: clock, showsRemaining: showsRemaining,
+                          scrubSeconds: $scrubSeconds, isScrubbing: $isScrubbing,
+                          isAccessoryScrolling: isAccessoryScrolling, seek: seek,
+                          onInteraction: onInteraction, onScrubbingChanged: onScrubbingChanged)
+    }
+
+    private func skip(_ seconds: Double) {
+        seek(state.clampedTime((clock?.read().time ?? state.currentTime) + seconds))
+    }
+
+    private func control(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button {
+            onInteraction()
+            action()
+        } label: {
+            Label(title, systemImage: symbol).labelStyle(.iconOnly).ravePlayerControlLabel()
+                .font(.title2)
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .ravePlayerButtonStyle()
+        .help(title)
+        .accessibilityLabel(title)
+    }
+}
+
+/// The timeline row: the only part of the bar that reads the playhead, so a
+/// moving one re-renders it alone (`RAVEPlayerClock`).
+///
+/// And only as often as it can show a change: it reads the clock as often as
+/// the clock moves, but draws the playhead rounded to `step(for:)`, through
+/// an equatable view that stops there while the step is the same. Drawn on
+/// every one of a video window's 30 reports a second, the row still had
+/// SwiftUI lay the whole strip out again each time, about 20 ms a pass on the
+/// Vision Pro (2026-11-14), for a label that changes once a second and a
+/// scrubber that moves a point every second or so.
+private struct PlayerTimelineRow: View {
+    let state: RAVEPlayerControlState
+    let clock: RAVEPlayerClock?
+    let showsRemaining: Bool
+    @Binding var scrubSeconds: Double?
+    @Binding var isScrubbing: Bool
+    let isAccessoryScrolling: Bool
+    let seek: (Double) -> Void
+    let onInteraction: () -> Void
+    let onScrubbingChanged: (Bool) -> Void
+
+    var body: some View {
+        if let refresh = clock?.refresh {
+            // A timebase SwiftUI can't observe: read on a schedule.
+            TimelineView(.periodic(from: .now, by: refresh / .seconds(1))) { _ in content }
+        } else {
+            content
+        }
+    }
+
+    private var content: some View {
+        PlayerTimelineContent(state: shown, showsRemaining: showsRemaining, scrubSeconds: $scrubSeconds,
+                              isScrubbing: $isScrubbing, isAccessoryScrolling: isAccessoryScrolling, seek: seek,
+                              onInteraction: onInteraction, onScrubbingChanged: onScrubbingChanged)
+            .equatable()
+    }
+
+    /// `state` with the clock's reading, rounded down to the step the row
+    /// shows; read here so that only this view depends on the clock.
+    private var shown: RAVEPlayerControlState {
+        guard let clock else { return state }
+        var state = state
+        let now = clock.read()
+        let step = Self.step(for: state.duration)
+        state.currentTime = (now.time / step).rounded(.down) * step
+        state.bufferedUntil = (now.buffered / step).rounded(.down) * step
+        return state
+    }
+
+    /// Seconds between drawn playheads: a second at most, for the label;
+    /// otherwise about a point of a scrubber 2000 points long, and no less
+    /// than a tenth of a second.
+    static func step(for duration: Double) -> Double {
+        guard duration.isFinite, duration > 0 else { return 1 }
+        return min(1, max(duration / 2000, 0.1))
+    }
+}
+
+/// The timeline row as drawn. Equal (and not drawn again) while the shown
+/// state is: its closures and bindings come from a bar that rarely changes.
+private struct PlayerTimelineContent: View, Equatable {
+    let state: RAVEPlayerControlState
+    let showsRemaining: Bool
+    @Binding var scrubSeconds: Double?
+    @Binding var isScrubbing: Bool
+    let isAccessoryScrolling: Bool
+    let seek: (Double) -> Void
+    let onInteraction: () -> Void
+    let onScrubbingChanged: (Bool) -> Void
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.state == rhs.state && lhs.showsRemaining == rhs.showsRemaining
+            && lhs.isAccessoryScrolling == rhs.isAccessoryScrolling
+    }
+
+    var body: some View { row(state) }
+
     /// Position, scrubber, and the duration, or on the strip the time left.
     /// Live only for an endless stream: while a player is still loading its
     /// duration reads 0, and that is shown as an inert scrubber rather than
     /// flashing "Live" until the length arrives.
-    @ViewBuilder private func timelineRow(showsRemaining: Bool) -> some View {
+    @ViewBuilder private func row(_ state: RAVEPlayerControlState) -> some View {
         if state.isLive {
             Label("Live", systemImage: "dot.radiowaves.left.and.right")
                 .font(.caption)
@@ -606,23 +740,23 @@ public struct RAVEPlayerControls<Accessories: View>: View {
                 })
                 .disabled(!state.isSeekable)
                 .accessibilityLabel("Playback position")
-                .background { if state.isSeekable { timelineMarks } }
+                .background { if state.isSeekable { marks(state) } }
                 #if os(visionOS)
-                .overlay { if state.isSeekable { markedRangeTrack } }
+                .overlay { if state.isSeekable { markedRangeTrack(state) } }
                 #endif
                 #else
                 ProgressView(value: position, total: state.isSeekable ? state.duration : 1)
                     .accessibilityLabel("Playback position")
-                    .background { if state.isSeekable { timelineMarks } }
+                    .background { if state.isSeekable { marks(state) } }
                 #endif
-                Text(durationLabel(position: position, showsRemaining: showsRemaining))
+                Text(durationLabel(state, position: position))
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
         }
     }
 
-    private func durationLabel(position: Double, showsRemaining: Bool) -> String {
+    private func durationLabel(_ state: RAVEPlayerControlState, position: Double) -> String {
         guard state.isSeekable else { return "–:––" }
         guard showsRemaining else { return RAVEPlayerControlState.timecode(state.duration) }
         return "−" + RAVEPlayerControlState.timecode(max(0, state.duration - position))
@@ -631,7 +765,7 @@ public struct RAVEPlayerControls<Accessories: View>: View {
     /// The buffered stretch and loop markers behind the track, and the marked
     /// ranges (skippable segments) just under it, where the track can't
     /// cover them.
-    private var timelineMarks: some View {
+    private func marks(_ state: RAVEPlayerControlState) -> some View {
         GeometryReader { geometry in
             let width = geometry.size.width
             let x = { (time: Double) in width * state.clampedTime(time) / state.duration }
@@ -665,7 +799,7 @@ public struct RAVEPlayerControls<Accessories: View>: View {
     /// track is a pill as tall as the slider itself: a line inside it, near
     /// its bottom, cut by the pill's rounded ends where a segment runs to
     /// either end of the film.
-    private var markedRangeTrack: some View {
+    private func markedRangeTrack(_ state: RAVEPlayerControlState) -> some View {
         GeometryReader { geometry in
             let width = geometry.size.width
             let x = { (time: Double) in width * state.clampedTime(time) / state.duration }
@@ -686,22 +820,6 @@ public struct RAVEPlayerControls<Accessories: View>: View {
     #else
     private static var markedRangeOffset: CGFloat { 9 }
     #endif
-
-    private func skip(_ seconds: Double) { seek(state.clampedTime(state.currentTime + seconds)) }
-
-    private func control(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
-        Button {
-            onInteraction()
-            action()
-        } label: {
-            Label(title, systemImage: symbol).labelStyle(.iconOnly).ravePlayerControlLabel()
-                .font(.title2)
-                .contentTransition(.symbolEffect(.replace))
-        }
-        .ravePlayerButtonStyle()
-        .help(title)
-        .accessibilityLabel(title)
-    }
 }
 
 public extension View {

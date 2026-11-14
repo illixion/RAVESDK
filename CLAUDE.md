@@ -502,6 +502,15 @@ use it. Native SwiftUI scrubbing seeks only on release. Scrub and accessory
 scroll lifecycles must hold the host's auto-hide timer; labels need the explicit
 `ravePlayerControlLabel()` hit area. RealityKit pictures put these controls in
 an ornament, not a 2D overlay inside the picture's depth region.
+**A playhead that moves many times a second goes in a `RAVEPlayerClock`, not
+the state.** In the state, every report renders the whole bar again, and the
+strip then measures all six ways of filling its row (`ViewThatFits`): a video
+window's 30 reports a second held the Vision Pro's main thread at 83-98 % with
+the bar up (2026-11-14). Given a clock, only the timeline reads it, and it
+draws the playhead rounded to what it can show (`PlayerTimelineRow.step`: a
+second at most, a point of the scrubber at least) through an equatable view;
+with the clock frozen the same scene used 24 %. A clock SwiftUI can't observe
+(a CoreMedia timebase) passes a `refresh` interval.
 The control sizes itself, so hosts need no width: an ornament proposes none and
 takes the ideal, which once collapsed the bar to ~237pt (`PlayerControlsWidth`
 answers natural width on visionOS, a compact one elsewhere so measure-then-fit
