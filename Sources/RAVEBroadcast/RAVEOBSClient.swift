@@ -5,8 +5,10 @@
  Settings, port 4455). This speaks protocol version 5: the Hello / Identify
  handshake with its challenge authentication, then requests one at a time.
  Enough for a broadcaster to set OBS up for its feed: the Media Source that
- plays it, a delay filter on a capture source and an audio sync offset, so a
- delayed program and the game beside it in OBS can't disagree.
+ plays it, a fallback card beneath it that airs when the feed drops (no one
+ has to switch scenes, so it works when the broadcaster has died), a delay
+ filter on a capture source and an audio sync offset, so a delayed program and
+ the game beside it in OBS can't disagree.
 
  Lifted from Longwave's companion (`OBSWebSocketClient`, localhost only, browser
  sources) when spatial-ai-character's stream became the second consumer, and
@@ -265,10 +267,12 @@ extension RAVEOBSClient {
     /// The Media Source settings that keep an RTSP feed near live: a network
     /// stream, not a file; 1 MB of network buffering; hardware decoding; not
     /// restarted when the source is shown again, kept open while hidden, and
-    /// reconnected a second after a drop.
+    /// reconnected a second after a drop. When the feed ends it shows nothing
+    /// rather than its last frame, so whatever is beneath it (a fallback,
+    /// `placeBeneath`) is on air until the feed is back.
     public static func liveMediaSettings(url: String) -> [String: RAVEOBSValue] {
         ["is_local_file": false, "input": .string(url), "buffering_mb": 1, "hw_decode": true,
-         "restart_on_activate": false, "close_when_inactive": false, "clear_on_media_end": false,
+         "restart_on_activate": false, "close_when_inactive": false, "clear_on_media_end": true,
          "reconnect_delay_sec": 1]
     }
 
@@ -312,5 +316,155 @@ extension RAVEOBSClient {
     public func setAudioSyncOffset(_ milliseconds: Int, input: String) async throws {
         try await request("SetInputAudioSyncOffset", ["inputName": .string(input),
                                                       "inputAudioSyncOffset": .number(Double(milliseconds))])
+    }
+}
+
+// MARK: - A fallback beneath the feed
+
+extension RAVEOBSClient {
+
+    /// One source placed in a scene, as `GetSceneItemList` gives it; index 0
+    /// is the bottom.
+    public struct SceneItem: Sendable, Equatable {
+        public var id: Int
+        public var index: Int
+        public var source: String
+        public var enabled: Bool
+
+        public init(id: Int, index: Int, source: String, enabled: Bool) {
+            self.id = id
+            self.index = index
+            self.source = source
+            self.enabled = enabled
+        }
+    }
+
+    /// The canvas (base) size.
+    public func canvasSize() async throws -> (width: Int, height: Int) {
+        let reply = try await request("GetVideoSettings")
+        return (reply["baseWidth"]?.int ?? 1920, reply["baseHeight"]?.int ?? 1080)
+    }
+
+    /// Every scene's name.
+    public func sceneNames() async throws -> [String] {
+        let reply = try await request("GetSceneList")
+        return (reply["scenes"]?.array ?? []).compactMap { $0["sceneName"]?.string }
+    }
+
+    /// What `scene` holds, bottom first.
+    public func sceneItems(in scene: String) async throws -> [SceneItem] {
+        let reply = try await request("GetSceneItemList", ["sceneName": .string(scene)])
+        return (reply["sceneItems"]?.array ?? []).compactMap { item in
+            guard let id = item["sceneItemId"]?.int, let source = item["sourceName"]?.string else { return nil }
+            return SceneItem(id: id, index: item["sceneItemIndex"]?.int ?? 0, source: source,
+                             enabled: item["sceneItemEnabled"]?.bool ?? true)
+        }.sorted { $0.index < $1.index }
+    }
+
+    /// The first input kind this OBS has that starts with one of `prefixes`,
+    /// in their order, versioned as OBS names it (`text_ft2_source_v2`).
+    public func inputKind(startingWith prefixes: [String]) async throws -> String? {
+        let reply = try await request("GetInputKindList", ["unversioned": false])
+        let kinds = (reply["inputKinds"]?.array ?? []).compactMap(\.string)
+        for prefix in prefixes {
+            if let kind = kinds.filter({ $0.hasPrefix(prefix) }).max() { return kind }
+        }
+        return nil
+    }
+
+    /// Makes a scene named `name` that is a plain card: a canvas-sized
+    /// `background` (OBS's ABGR, opaque charcoal by default) and `text`
+    /// centred on it. A scene by that name already there is left exactly as
+    /// it is, so the person can make it their own in OBS. Returns whether it
+    /// was made. The text needs OBS's text source (FreeType on macOS and
+    /// Linux, GDI+ on Windows); without one the card is the colour alone.
+    @discardableResult
+    public func ensureCardScene(named name: String, text: String, background: UInt32 = 0xFF1E_1A18) async throws -> Bool {
+        if try await sceneNames().contains(name) { return false }
+        do {
+            try await request("CreateScene", ["sceneName": .string(name)])
+        } catch Failure.request(_, let code) where code == Self.alreadyExists {
+            return false
+        }
+        let canvas = try await canvasSize()
+        try await addInput(to: name, named: "\(name) background", kind: "color_source_v3",
+                           settings: ["color": .number(Double(background)), "width": .number(Double(canvas.width)),
+                                      "height": .number(Double(canvas.height))])
+        guard let kind = try await inputKind(startingWith: ["text_ft2_source", "text_gdiplus"]) else { return true }
+        let windows = kind.hasPrefix("text_gdiplus")
+        var settings: [String: RAVEOBSValue] = [
+            "text": .string(text),
+            "font": ["face": windows ? "Arial" : "Helvetica", "size": 96, "style": "Regular", "flags": 0],
+        ]
+        if windows {
+            settings["color"] = .number(Double(0xFF_FFFF))
+        } else {
+            settings["color1"] = .number(Double(UInt32.max))
+            settings["color2"] = .number(Double(UInt32.max))
+        }
+        let item = try await addInput(to: name, named: "\(name) text", kind: kind, settings: settings)
+        // Alignment 0 is the centre: the text's middle sits on the canvas's.
+        try await request("SetSceneItemTransform", [
+            "sceneName": .string(name), "sceneItemId": .number(Double(item)),
+            "sceneItemTransform": ["alignment": 0, "positionX": .number(Double(canvas.width) / 2),
+                                   "positionY": .number(Double(canvas.height) / 2)],
+        ])
+        return true
+    }
+
+    /// Creates an input in `scene`, or places the existing input of that
+    /// name there (input names are global in OBS). Returns its scene item.
+    @discardableResult
+    private func addInput(to scene: String, named name: String, kind: String,
+                          settings: [String: RAVEOBSValue]) async throws -> Int {
+        do {
+            let reply = try await request("CreateInput", ["sceneName": .string(scene), "inputName": .string(name),
+                                                          "inputKind": .string(kind), "inputSettings": .object(settings),
+                                                          "sceneItemEnabled": true])
+            return reply["sceneItemId"]?.int ?? 0
+        } catch Failure.request(_, let code) where code == Self.alreadyExists {
+            let reply = try await request("CreateSceneItem", ["sceneName": .string(scene), "sourceName": .string(name),
+                                                              "sceneItemEnabled": true])
+            return reply["sceneItemId"]?.int ?? 0
+        }
+    }
+
+    /// Puts `source` (a fallback scene) beneath `feed` in every scene that
+    /// holds `feed`, shown or hidden: added just under it where it is
+    /// missing, moved just under it where it sits above, and left where it
+    /// is when it is anywhere beneath already. With the feed's Media Source
+    /// clearing when the feed ends (`liveMediaSettings`), it is what goes on
+    /// air when the feed drops, the app's death included, with nobody
+    /// switching scenes. Returns the scenes that hold the feed.
+    @discardableResult
+    public func placeBeneath(_ source: String, feed: String, enabled: Bool) async throws -> [String] {
+        var holding: [String] = []
+        for scene in try await sceneNames() where scene != source {
+            let items = try await sceneItems(in: scene)
+            guard let feedItem = items.first(where: { $0.source == feed }) else { continue }
+            holding.append(scene)
+            if let placed = items.first(where: { $0.source == source }) {
+                if placed.index > feedItem.index {
+                    try await setIndex(of: placed.id, in: scene, to: feedItem.index)
+                }
+                if placed.enabled != enabled {
+                    try await request("SetSceneItemEnabled", ["sceneName": .string(scene),
+                                                              "sceneItemId": .number(Double(placed.id)),
+                                                              "sceneItemEnabled": .bool(enabled)])
+                }
+            } else {
+                let reply = try await request("CreateSceneItem", ["sceneName": .string(scene),
+                                                                  "sourceName": .string(source),
+                                                                  "sceneItemEnabled": .bool(enabled)])
+                // A new item goes on top; taking the feed's index puts it just under the feed.
+                if let id = reply["sceneItemId"]?.int { try await setIndex(of: id, in: scene, to: feedItem.index) }
+            }
+        }
+        return holding
+    }
+
+    private func setIndex(of item: Int, in scene: String, to index: Int) async throws {
+        try await request("SetSceneItemIndex", ["sceneName": .string(scene), "sceneItemId": .number(Double(item)),
+                                                "sceneItemIndex": .number(Double(index))])
     }
 }

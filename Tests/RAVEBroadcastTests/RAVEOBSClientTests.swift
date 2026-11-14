@@ -49,6 +49,8 @@ struct RAVEOBSClientTests {
         #expect(create["inputSettings"]?["is_local_file"]?.bool == false)
         #expect(create["inputSettings"]?["buffering_mb"]?.int == 1)
         #expect(create["inputSettings"]?["restart_on_activate"]?.bool == false)
+        // A dropped feed shows nothing, so the fallback beneath it is what airs.
+        #expect(create["inputSettings"]?["clear_on_media_end"]?.bool == true)
         #expect(requests[4].data["inputSettings"]?["input"]?.string == "rtsp://127.0.0.1:8554/other")
         #expect(requests[4].data["overlay"]?.bool == true)
     }
@@ -78,6 +80,80 @@ struct RAVEOBSClientTests {
         }
     }
 
+    @Test func theFallbackCardIsMadeOnceAndThenLeftAsThePersonMadeIt() async throws {
+        let server = try FakeOBS(password: nil)
+        defer { server.stop() }
+        let client = RAVEOBSClient(host: "127.0.0.1", port: try await server.ready(), timeout: 2)
+        #expect(try await client.ensureCardScene(named: "Program fallback", text: "Back in a moment"))
+        #expect(server.scene("Program fallback") == ["Program fallback background", "Program fallback text"])
+        let requests = server.requests
+        let background = try #require(requests.first { $0.data["inputKind"]?.string == "color_source_v3" })
+        #expect(background.data["inputSettings"]?["width"]?.int == 1920)
+        #expect(background.data["inputSettings"]?["height"]?.int == 1080)
+        let text = try #require(requests.first { $0.data["inputKind"]?.string == "text_ft2_source_v2" })
+        #expect(text.data["inputSettings"]?["text"]?.string == "Back in a moment")
+        let transform = try #require(requests.first { $0.type == "SetSceneItemTransform" })
+        #expect(transform.data["sceneItemTransform"]?["alignment"]?.int == 0)
+        #expect(transform.data["sceneItemTransform"]?["positionX"]?.int == 960)
+        #expect(transform.data["sceneItemTransform"]?["positionY"]?.int == 540)
+
+        // The person changes it in OBS; a second go-live doesn't touch it.
+        server.setScene("Program fallback", ["My BRB art"])
+        let before = server.requests.count
+        #expect(try await client.ensureCardScene(named: "Program fallback", text: "Back in a moment") == false)
+        #expect(server.requests.dropFirst(before).map(\.type) == ["GetSceneList"])
+        #expect(server.scene("Program fallback") == ["My BRB art"])
+    }
+
+    @Test func onWindowsTheCardUsesGDIText() async throws {
+        let server = try FakeOBS(password: nil, kinds: ["color_source_v3", "text_gdiplus_v2", "text_gdiplus_v3"])
+        defer { server.stop() }
+        let client = RAVEOBSClient(host: "127.0.0.1", port: try await server.ready(), timeout: 2)
+        try await client.ensureCardScene(named: "Program fallback", text: "Back in a moment")
+        let text = try #require(server.requests.first { $0.data["inputKind"]?.string?.hasPrefix("text_") == true })
+        #expect(text.data["inputKind"]?.string == "text_gdiplus_v3")
+        #expect(text.data["inputSettings"]?["font"]?["face"]?.string == "Arial")
+    }
+
+    @Test func theFallbackGoesJustBeneathTheFeedInEverySceneThatHasIt() async throws {
+        let server = try FakeOBS(password: nil, scenes: [
+            ("Just chatting", ["Webcam", "Program feed", "Alerts"]),
+            ("Game", ["Capture card", "Program feed"]),
+            ("BRB", ["Image"]),
+            ("Program fallback", ["Program fallback background"]),
+        ])
+        defer { server.stop() }
+        let client = RAVEOBSClient(host: "127.0.0.1", port: try await server.ready(), timeout: 2)
+        let holding = try await client.placeBeneath("Program fallback", feed: "Program feed", enabled: true)
+        #expect(holding == ["Just chatting", "Game"])
+        #expect(server.scene("Just chatting") == ["Webcam", "Program fallback", "Program feed", "Alerts"])
+        #expect(server.scene("Game") == ["Capture card", "Program fallback", "Program feed"])
+        #expect(server.scene("BRB") == ["Image"])
+
+        // Again: nothing to add or move.
+        let before = server.requests.count
+        try await client.placeBeneath("Program fallback", feed: "Program feed", enabled: true)
+        #expect(!server.requests.dropFirst(before).contains { $0.type.hasPrefix("Create") || $0.type == "SetSceneItemIndex" })
+
+        // A keyed overlay over a game: hidden, not removed.
+        try await client.placeBeneath("Program fallback", feed: "Program feed", enabled: false)
+        #expect(server.isEnabled("Program fallback", in: "Game") == false)
+        #expect(server.scene("Game") == ["Capture card", "Program fallback", "Program feed"])
+    }
+
+    @Test func aFallbackMovedAboveTheFeedGoesBackBeneathOneBeneathStays() async throws {
+        let server = try FakeOBS(password: nil, scenes: [
+            ("Above", ["Webcam", "Program feed", "Alerts", "Program fallback"]),
+            ("Below", ["Program fallback", "Webcam", "Program feed"]),
+            ("Program fallback", []),
+        ])
+        defer { server.stop() }
+        let client = RAVEOBSClient(host: "127.0.0.1", port: try await server.ready(), timeout: 2)
+        try await client.placeBeneath("Program fallback", feed: "Program feed", enabled: true)
+        #expect(server.scene("Above") == ["Webcam", "Program fallback", "Program feed", "Alerts"])
+        #expect(server.scene("Below") == ["Program fallback", "Webcam", "Program feed"])
+    }
+
     @Test func nothingListeningIsUnreachableNotAHang() async throws {
         // A port that was just free.
         let server = try FakeOBS(password: nil)
@@ -90,9 +166,11 @@ struct RAVEOBSClientTests {
     }
 }
 
-/// A one-scene OBS that speaks obs-websocket v5 over loopback and remembers
-/// every request. Inputs it knows: "Capture card". A second create of the same
-/// input or filter answers 601, an unknown input 600.
+/// An OBS that speaks obs-websocket v5 over loopback and remembers every
+/// request: scenes holding items (bottom first), "Scene" alone by default.
+/// Inputs it knows: "Capture card" and whatever the scenes hold. A second
+/// create of the same input, scene or filter answers 601, an unknown input or
+/// scene 600.
 private final class FakeOBS: @unchecked Sendable {
     struct Request: Sendable {
         var type: String
@@ -105,14 +183,47 @@ private final class FakeOBS: @unchecked Sendable {
     private let lock = NSLock()
     private var _requests: [Request] = []
     private var created: Set<String> = []
+    private struct Item {
+        var id: Int
+        var source: String
+        var enabled = true
+    }
+    private var scenes: [(name: String, items: [Item])]
+    private var nextItem = 1
+    private let kinds: [String]
     private var connections: [NWConnection] = []
     private static let salt = "c2FsdA=="
     private static let challenge = "Y2hhbGxlbmdl"
 
     var requests: [Request] { lock.withLock { _requests } }
 
-    init(password: String?) throws {
+    /// A scene's sources, bottom first; nil when there's no such scene.
+    func scene(_ name: String) -> [String]? {
+        lock.withLock { scenes.first { $0.name == name }?.items.map(\.source) }
+    }
+
+    func isEnabled(_ source: String, in scene: String) -> Bool? {
+        lock.withLock { scenes.first { $0.name == scene }?.items.first { $0.source == source }?.enabled }
+    }
+
+    /// What the person made of a scene in OBS.
+    func setScene(_ name: String, _ sources: [String]) {
+        lock.withLock {
+            guard let at = scenes.firstIndex(where: { $0.name == name }) else { return }
+            scenes[at].items = sources.map { source in defer { nextItem += 1 }; return Item(id: nextItem, source: source) }
+        }
+    }
+
+    init(password: String?, scenes: [(String, [String])] = [("Scene", [])],
+         kinds: [String] = ["color_source_v3", "ffmpeg_source", "text_ft2_source_v2"]) throws {
         self.password = password
+        self.kinds = kinds
+        var next = 1
+        self.scenes = scenes.map { name, sources in
+            (name, sources.map { source in defer { next += 1 }; return Item(id: next, source: source) })
+        }
+        nextItem = next
+        for (_, sources) in scenes { for source in sources { created.insert("input:" + source) } }
         let parameters = NWParameters.tcp
         let websocket = NWProtocolWebSocket.Options()
         websocket.autoReplyPing = true
@@ -197,10 +308,48 @@ private final class FakeOBS: @unchecked Sendable {
         lock.withLock {
             switch type {
             case "GetCurrentProgramScene":
-                return (100, ["currentProgramSceneName": "Scene", "sceneName": "Scene"])
+                let name = scenes.first?.name ?? "Scene"
+                return (100, ["currentProgramSceneName": .string(name), "sceneName": .string(name)])
+            case "GetSceneList":
+                return (100, ["scenes": .array(scenes.map { ["sceneName": .string($0.name)] })])
+            case "CreateScene":
+                let name = data["sceneName"]?.string ?? ""
+                guard !scenes.contains(where: { $0.name == name }) else { return (601, [:]) }
+                scenes.append((name, []))
+                return (100, [:])
+            case "GetSceneItemList":
+                guard let scene = scenes.first(where: { $0.name == data["sceneName"]?.string }) else { return (600, [:]) }
+                return (100, ["sceneItems": .array(scene.items.enumerated().map { index, item in
+                    ["sceneItemId": .number(Double(item.id)), "sceneItemIndex": .number(Double(index)),
+                     "sourceName": .string(item.source), "sceneItemEnabled": .bool(item.enabled)]
+                })])
+            case "GetVideoSettings":
+                return (100, ["baseWidth": 1920, "baseHeight": 1080, "outputWidth": 1920, "outputHeight": 1080])
+            case "GetInputKindList":
+                return (100, ["inputKinds": .array(kinds.map { .string($0) })])
             case "CreateInput":
                 let name = data["inputName"]?.string ?? ""
-                return created.insert("input:" + name).inserted ? (100, ["sceneItemId": 7]) : (601, [:])
+                guard created.insert("input:" + name).inserted else { return (601, [:]) }
+                return (100, ["sceneItemId": .number(Double(place(name, in: data["sceneName"]?.string ?? "",
+                                                                   enabled: data["sceneItemEnabled"]?.bool ?? true)))])
+            case "CreateSceneItem":
+                let source = data["sourceName"]?.string ?? ""
+                guard scenes.contains(where: { $0.name == data["sceneName"]?.string }),
+                      created.contains("input:" + source) || scenes.contains(where: { $0.name == source })
+                else { return (600, [:]) }
+                return (100, ["sceneItemId": .number(Double(place(source, in: data["sceneName"]?.string ?? "",
+                                                                   enabled: data["sceneItemEnabled"]?.bool ?? true)))])
+            case "SetSceneItemIndex", "SetSceneItemEnabled", "SetSceneItemTransform":
+                guard let at = scenes.firstIndex(where: { $0.name == data["sceneName"]?.string }),
+                      let from = scenes[at].items.firstIndex(where: { $0.id == data["sceneItemId"]?.int })
+                else { return (600, [:]) }
+                if type == "SetSceneItemIndex" {
+                    let item = scenes[at].items.remove(at: from)
+                    scenes[at].items.insert(item, at: min(data["sceneItemIndex"]?.int ?? 0, scenes[at].items.count))
+                } else if type == "SetSceneItemEnabled" {
+                    scenes[at].items[from].enabled = data["sceneItemEnabled"]?.bool ?? true
+                }
+                return (100, [:])
             case "CreateSourceFilter":
                 let name = (data["sourceName"]?.string ?? "") + "/" + (data["filterName"]?.string ?? "")
                 return created.insert("filter:" + name).inserted ? (100, [:]) : (601, [:])
@@ -210,6 +359,14 @@ private final class FakeOBS: @unchecked Sendable {
                 return (100, [:])
             }
         }
+    }
+
+    /// Puts `source` on top of `scene`; under the lock.
+    private func place(_ source: String, in scene: String, enabled: Bool) -> Int {
+        guard let at = scenes.firstIndex(where: { $0.name == scene }) else { return 0 }
+        defer { nextItem += 1 }
+        scenes[at].items.append(Item(id: nextItem, source: source, enabled: enabled))
+        return nextItem
     }
 
     private func send(_ value: RAVEOBSValue, on connection: NWConnection) {
