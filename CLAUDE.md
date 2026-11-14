@@ -1352,7 +1352,14 @@ out of the eyes' reach in a head-following HUD), sized by angle
 (`presentationPointAngle`, 1 mrad a point), not the HUD's scale: at that scale the
 controls were too small to hit (device, 2026-11-14). A tap on the picture or the
 space closing dismisses it. A plain `.popover` there never shows.
-`showsMoveHandle` (default on) is the white drag handle above the viewer, which
+**Its chrome is one row under the viewer, laid out like Hypnos's cinema HUD and a
+visionOS window bar** (2026-11-14): the white grab bar in the middle (it drags
+across the view and in depth, 0.5-3 m), the owner's `barControl` on its left, and
+Recenter (straight ahead at the same distance) and Window as round icon buttons on
+its right. It used to put the grab bar above the viewer and the buttons in a glass
+bar of their own. The deeper difference stays: the cinema HUD eases after the head
+(`CinemaHUDFollow`) inside `HUDFraming`'s limits, this one is anchored rigidly.
+`showsMoveHandle` (default on) hides the grab bar, keeping its place, which
 reads as stray window chrome over a picture that fills the HUD; `chromeFollowsControls`
 (default off) fades the bottom bar with the owner's `raveViewerControls(visible:)`.
 Don't move a RealityView through the HUD: one taken there and back drew white. Use a declared SwiftUI `Attachment` for HUD controls:

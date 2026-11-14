@@ -485,50 +485,77 @@ private struct ViewerHUDSpace: View {
             }
         }
     }
+    /// The viewer, and under it one row laid out like a visionOS window's bar
+    /// and the cinema HUD's (Hypnos): the white grab bar in the middle, the
+    /// owner's control (`barControl`, else the size) on its left, Recenter and
+    /// Window as round buttons on its right. The grab bar used to sit above
+    /// the viewer and the buttons in a glass bar of their own, unlike the
+    /// video HUD (user, 2026-11-14).
     private func hudContent(_ portal: RAVEViewerHUDPortal) -> some View {
         let barShown = !portal.chromeFollowsControls || portal.controls?.visible != false
         return VStack(spacing: 12) {
-            if portal.showsMoveHandle {
-                Capsule().fill(.white.opacity(0.8))
-                    .frame(width: 180, height: 14)
-                    .padding(16)
-                    .contentShape(.rect)
-                    .accessibilityLabel("Move HUD")
-                    .gesture(DragGesture().onChanged { value in
-                        if dragOrigin == nil { dragOrigin = portal.offset }
-                        guard let origin = dragOrigin else { return }
-                        let scale = portal.width / Float(max(portal.size.width, 1))
-                        portal.offset.x = min(0.6, max(-0.6, origin.x + Float(value.translation.width) * scale))
-                        portal.offset.y = min(0.5, max(-0.5, origin.y - Float(value.translation.height) * scale))
-                    }.onEnded { _ in dragOrigin = nil })
-            }
             ViewerHUDMount(portal: portal)
                 .frame(width: portal.size.width, height: portal.size.height)
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.contentSpace)) } action: { mountFrame = $0 }
-            HStack {
-                Button("Return to Window", systemImage: "rectangle.on.rectangle") {
-                    Task { await portal.returnToWindow(dismiss: dismissSpace) }
+            HStack(spacing: 20) {
+                Group {
+                    if let control = portal.barControl {
+                        control
+                    } else {
+                        Slider(value: Binding(get: { Double(portal.width) }, set: { portal.width = Float($0) }), in: 0.4...1.8)
+                            .frame(width: 180)
+                            .accessibilityLabel("HUD size")
+                    }
                 }
-                .keyboardShortcut(.escape, modifiers: [])
-                .accessibilityIdentifier("rave.hud.return")
-                .disabled(portal.isChangingPresentation)
-                if let control = portal.barControl {
-                    control
-                } else {
-                    Slider(value: Binding(get: { Double(portal.width) }, set: { portal.width = Float($0) }), in: 0.4...1.8)
-                        .frame(width: 180)
-                        .accessibilityLabel("HUD size")
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .glassBackgroundEffect(in: Capsule())
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                moveHandle(portal)
+                HStack(spacing: 12) {
+                    // Straight ahead at the distance it has, as the cinema HUD's Recenter.
+                    Button("Recenter", systemImage: "scope") { portal.offset = SIMD3(0, 0, portal.offset.z) }
+                    Button("Return to Window", systemImage: "macwindow") {
+                        Task { await portal.returnToWindow(dismiss: dismissSpace) }
+                    }
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .accessibilityIdentifier("rave.hud.return")
+                    .disabled(portal.isChangingPresentation)
                 }
-                Button("Recenter", systemImage: "scope") { portal.offset = SIMD3(0, 0, -1.3) }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.circle)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(12)
-            .glassBackgroundEffect()
+            .frame(width: portal.size.width)
             .opacity(barShown ? 1 : 0)
             .allowsHitTesting(barShown)
             .animation(.easeInOut(duration: 0.25), value: barShown)
         }
         .coordinateSpace(.named(Self.contentSpace))
         .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSize = $0 }
+    }
+
+    /// The grab bar: drags the HUD across the view and, as the cinema HUD's
+    /// does, nearer or further (0.5 to 3 m). Hidden by `showsMoveHandle`
+    /// without giving up its place, so the row doesn't shift.
+    private func moveHandle(_ portal: RAVEViewerHUDPortal) -> some View {
+        Capsule().fill(.white.opacity(0.8))
+            .frame(width: 180, height: 14)
+            .padding(.vertical, 16)
+            .contentShape(.rect)
+            .accessibilityLabel("Move HUD")
+            .gesture(DragGesture().onChanged { value in
+                if dragOrigin == nil { dragOrigin = portal.offset }
+                guard let origin = dragOrigin else { return }
+                let scale = portal.width / Float(max(portal.size.width, 1))
+                let move = value.translation3D
+                portal.offset.x = min(0.6, max(-0.6, origin.x + Float(move.x) * scale))
+                portal.offset.y = min(0.5, max(-0.5, origin.y - Float(move.y) * scale))
+                portal.offset.z = min(-0.5, max(-3, origin.z + Float(move.z) * scale))
+            }.onEnded { _ in dragOrigin = nil })
+            .opacity(portal.showsMoveHandle ? 1 : 0)
+            .allowsHitTesting(portal.showsMoveHandle)
     }
 
     /// Hangs an open panel over the right of the viewer, 2 cm in front of it,
