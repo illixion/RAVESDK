@@ -1331,7 +1331,10 @@ directly in an immersive space (an `ImagePresentationComponent`'s spatial modes
 are transparent inside the attachment, device 2026-11-14) is lent to the HUD's
 space through `portal.spatialContent`; the space places it over the viewer's
 area (measured in the attachment, a sibling of the screen so it doesn't count
-in the screen's scale) and calls `fitSpatialContent` with that area in metres.
+in the screen's scale) and calls `fitSpatialContent` with that area in metres. A host that adds
+its own content to the HUD space (a forearm sleeve) uses `spaceDidOpen`, which
+hands it an empty entity in the space, and `spaceDidClose`; `returnToWindow()`
+leaves the HUD from code (a sleeve button), the way the bar's Return does.
 Don't move a RealityView through the HUD: one taken there and back drew white. Use a declared SwiftUI `Attachment` for HUD controls:
 runtime-created component attachments render but are absent from the simulator's
 XCUITest tree. The wrapper owns the window ornament and receives its content

@@ -30,6 +30,13 @@ public final class RAVEViewerHUDPortal {
     /// plane 5 mm behind the attachment, in front of the content: place the
     /// content further back than that (`fitSpatialContent` sets its position).
     @ObservationIgnored public var onSpatialContentTap: (@MainActor () -> Void)?
+    /// The HUD's space opened: `root` is the owner's, in the space's own
+    /// coordinates (the floor, not the head), for content it places and steps
+    /// itself, such as a remote worn on the forearm. Its scene may arrive a
+    /// frame or so later. The space hides the upper limbs throughout.
+    @ObservationIgnored public var spaceDidOpen: (@MainActor (Entity) -> Void)?
+    /// The HUD's space is closing; `root` and everything under it go with it.
+    @ObservationIgnored public var spaceDidClose: (@MainActor () -> Void)?
     public fileprivate(set) var openSpace: OpenImmersiveSpaceAction?
     public fileprivate(set) var dismissSpace: DismissImmersiveSpaceAction?
     /// The window still owns scene actions and geometry while its view is lent.
@@ -67,6 +74,12 @@ public final class RAVEViewerHUDPortal {
             restore()
         }
         isChangingPresentation = false
+    }
+
+    /// Ends the HUD from the owner's own controls (a remote on the forearm).
+    public func returnToWindow() async {
+        guard let dismissSpace else { return }
+        await returnToWindow(dismiss: dismissSpace)
     }
 
     fileprivate func returnToWindow(dismiss: DismissImmersiveSpaceAction) async {
@@ -373,6 +386,7 @@ private struct ViewerHUDSpace: View {
     private static let screenName = "rave.hud.screen"
     private static let spatialName = "rave.hud.spatial"
     private static let tapName = "rave.hud.spatial.tap"
+    private static let ownerName = "rave.hud.owner"
     private static let contentSpace = "rave.hud.content"
     @Environment(\.dismissImmersiveSpace) private var dismissSpace
     var body: some View {
@@ -396,6 +410,10 @@ private struct ViewerHUDSpace: View {
                     tap.isEnabled = false
                     head.addChild(tap)
                     content.add(head)
+                    let owner = Entity()
+                    owner.name = Self.ownerName
+                    content.add(owner)
+                    portal.spaceDidOpen?(owner)
                 } update: { content, _ in
                     guard let head = content.entities.first,
                           let screen = head.children.first(where: { $0.name == Self.screenName }),
@@ -417,6 +435,7 @@ private struct ViewerHUDSpace: View {
                 })
                 .onChange(of: scenePhase, initial: true) { _, phase in portal.hudPhase = phase }
                 .onDisappear {
+                    portal.spaceDidClose?()
                     // Hand lent content back before the viewer returns.
                     if let lent = portal.spatialContent, lent.parent?.name == Self.spatialName {
                         lent.removeFromParent()
