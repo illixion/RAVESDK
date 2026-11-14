@@ -13,6 +13,31 @@ public final class RAVEViewerHUDPortal {
     public fileprivate(set) var error: String?
     public var width: Float = 1
     public var offset = SIMD3<Float>(0, 0, -1.3)
+    /// The owner's own control for the HUD's bar, in place of its size
+    /// slider: what the viewer is changed by most while it covers the view
+    /// (a picture's opacity). Nil keeps the size slider.
+    public var barControl: AnyView?
+    /// The white handle above the viewer that drags the HUD. Styled like a
+    /// window's bar, it reads as stray system chrome over a picture that
+    /// fills the HUD (Hypnos's photo HUD turns it off for Immersive
+    /// RealityKit 3D, user 2026-11-14); Recenter still moves the HUD.
+    public var showsMoveHandle = true
+    /// The bar under the viewer shows only while the owner's controls do
+    /// (`raveViewerControls(visible:)`), so it hides with them. Faded, not
+    /// removed, so the HUD's layout doesn't move; it takes no input while hidden.
+    public var chromeFollowsControls = false
+    /// Popovers from the owner's controls while they are in the HUD. The HUD
+    /// is an immersive space, where visionOS presents no popover ("not
+    /// currently supported in Immersive contexts"), so a control using
+    /// `ravePlayerPopover` hands its content here and the space draws it
+    /// beside the viewer, clear of its picture. A tap on the picture, or the
+    /// HUD closing, dismisses it.
+    public let presentation = RAVEImmersivePlayerPresentation()
+    /// How large the panel's points are, as the angle one subtends from the
+    /// head (radians). The HUD's own scale shrank a popover's controls below
+    /// what gaze and pinch can hit (device, 2026-11-14); 1 mrad is about a
+    /// window's point at its usual distance.
+    public var presentationPointAngle: Float = 0.001
     /// RealityKit content that draws only in a window or directly in an
     /// immersive space, never inside a SwiftUI attachment: an
     /// `ImagePresentationComponent`'s spatial modes show nothing in the HUD's
@@ -388,6 +413,10 @@ private struct ViewerHUDSpace: View {
     private static let tapName = "rave.hud.spatial.tap"
     private static let ownerName = "rave.hud.owner"
     private static let contentSpace = "rave.hud.content"
+    private static let presentationName = "rave.hud.presentation"
+    /// The panel's width in points: fixed, so it can be placed before it has
+    /// been laid out (only its height is left to its content).
+    fileprivate static let presentationWidth: CGFloat = 400
     @Environment(\.dismissImmersiveSpace) private var dismissSpace
     var body: some View {
         Group {
@@ -414,7 +443,7 @@ private struct ViewerHUDSpace: View {
                     owner.name = Self.ownerName
                     content.add(owner)
                     portal.spaceDidOpen?(owner)
-                } update: { content, _ in
+                } update: { content, attachments in
                     guard let head = content.entities.first,
                           let screen = head.children.first(where: { $0.name == Self.screenName }),
                           let spatial = head.children.first(where: { $0.name == Self.spatialName }),
@@ -425,16 +454,27 @@ private struct ViewerHUDSpace: View {
                     let bounds = screen.visualBounds(relativeTo: screen)
                     if bounds.extents.x > 0 { screen.scale = SIMD3(repeating: portal.width / bounds.extents.x) }
                     placeSpatialContent(portal, in: spatial, tap: tap, screen: screen, bounds: bounds)
+                    if let panel = attachments.entity(for: Self.presentationName) {
+                        placePresentation(panel, portal, head: head, screen: screen, bounds: bounds)
+                    }
                 } attachments: {
                     Attachment(id: "viewer") {
                         hudContent(portal)
                     }
+                    Attachment(id: Self.presentationName) {
+                        HUDPresentationPanel(presentation: portal.presentation)
+                    }
                 }
                 .gesture(TapGesture().targetedToAnyEntity().onEnded { value in
-                    if value.entity.name == Self.tapName { portal.onSpatialContentTap?() }
+                    guard value.entity.name == Self.tapName else { return }
+                    // A tap on the picture closes an open panel first, as one
+                    // closes a popover in a window.
+                    if portal.presentation.isPresented { portal.presentation.dismiss() }
+                    else { portal.onSpatialContentTap?() }
                 })
                 .onChange(of: scenePhase, initial: true) { _, phase in portal.hudPhase = phase }
                 .onDisappear {
+                    portal.presentation.dismiss()
                     portal.spaceDidClose?()
                     // Hand lent content back before the viewer returns.
                     if let lent = portal.spatialContent, lent.parent?.name == Self.spatialName {
@@ -446,19 +486,22 @@ private struct ViewerHUDSpace: View {
         }
     }
     private func hudContent(_ portal: RAVEViewerHUDPortal) -> some View {
-        VStack(spacing: 12) {
-            Capsule().fill(.white.opacity(0.8))
-                .frame(width: 180, height: 14)
-                .padding(16)
-                .contentShape(.rect)
-                .accessibilityLabel("Move HUD")
-                .gesture(DragGesture().onChanged { value in
-                    if dragOrigin == nil { dragOrigin = portal.offset }
-                    guard let origin = dragOrigin else { return }
-                    let scale = portal.width / Float(max(portal.size.width, 1))
-                    portal.offset.x = min(0.6, max(-0.6, origin.x + Float(value.translation.width) * scale))
-                    portal.offset.y = min(0.5, max(-0.5, origin.y - Float(value.translation.height) * scale))
-                }.onEnded { _ in dragOrigin = nil })
+        let barShown = !portal.chromeFollowsControls || portal.controls?.visible != false
+        return VStack(spacing: 12) {
+            if portal.showsMoveHandle {
+                Capsule().fill(.white.opacity(0.8))
+                    .frame(width: 180, height: 14)
+                    .padding(16)
+                    .contentShape(.rect)
+                    .accessibilityLabel("Move HUD")
+                    .gesture(DragGesture().onChanged { value in
+                        if dragOrigin == nil { dragOrigin = portal.offset }
+                        guard let origin = dragOrigin else { return }
+                        let scale = portal.width / Float(max(portal.size.width, 1))
+                        portal.offset.x = min(0.6, max(-0.6, origin.x + Float(value.translation.width) * scale))
+                        portal.offset.y = min(0.5, max(-0.5, origin.y - Float(value.translation.height) * scale))
+                    }.onEnded { _ in dragOrigin = nil })
+            }
             ViewerHUDMount(portal: portal)
                 .frame(width: portal.size.width, height: portal.size.height)
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.contentSpace)) } action: { mountFrame = $0 }
@@ -469,16 +512,51 @@ private struct ViewerHUDSpace: View {
                 .keyboardShortcut(.escape, modifiers: [])
                 .accessibilityIdentifier("rave.hud.return")
                 .disabled(portal.isChangingPresentation)
-                Slider(value: Binding(get: { Double(portal.width) }, set: { portal.width = Float($0) }), in: 0.4...1.8)
-                    .frame(width: 180)
-                    .accessibilityLabel("HUD size")
+                if let control = portal.barControl {
+                    control
+                } else {
+                    Slider(value: Binding(get: { Double(portal.width) }, set: { portal.width = Float($0) }), in: 0.4...1.8)
+                        .frame(width: 180)
+                        .accessibilityLabel("HUD size")
+                }
                 Button("Recenter", systemImage: "scope") { portal.offset = SIMD3(0, 0, -1.3) }
             }
             .padding(12)
             .glassBackgroundEffect()
+            .opacity(barShown ? 1 : 0)
+            .allowsHitTesting(barShown)
+            .animation(.easeInOut(duration: 0.25), value: barShown)
         }
         .coordinateSpace(.named(Self.contentSpace))
         .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSize = $0 }
+    }
+
+    /// Hangs an open panel over the right of the viewer, 2 cm in front of it,
+    /// its right edge on the screen's, sized by angle
+    /// (`presentationPointAngle`), not by the screen's scale. The HUD follows
+    /// the head, so only the eyes can reach it: beside the viewer it was too
+    /// far to the right to look at (device, 2026-11-14). A sibling of the
+    /// screen, whose own bounds set its scale.
+    @MainActor
+    private func placePresentation(_ panel: Entity, _ portal: RAVEViewerHUDPortal, head: Entity,
+                                   screen: Entity, bounds: BoundingBox) {
+        if panel.parent !== head {
+            panel.removeFromParent()
+            head.addChild(panel)
+        }
+        panel.isEnabled = portal.presentation.isPresented
+        guard portal.presentation.isPresented, contentSize.width > 0, bounds.extents.x > 0 else { return }
+        // An attachment's own metres per point, before any scale.
+        let metresPerPoint = bounds.extents.x / Float(contentSize.width)
+        let scale = screen.scale.x
+        let distance = max(0.3, simd_length(screen.position))
+        let panelScale = distance * portal.presentationPointAngle / metresPerPoint
+        let halfWidth = Float(Self.presentationWidth) / 2 * metresPerPoint * panelScale
+        panel.scale = SIMD3(repeating: panelScale)
+        panel.position = screen.position + SIMD3<Float>(
+            bounds.max.x * scale - halfWidth,
+            bounds.center.y * scale,
+            0.02)
     }
 
     /// Puts the portal's lent content over the viewer's area of the
@@ -539,6 +617,20 @@ private struct HUDControlsValue: Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.identity == rhs.identity }
 }
 
+/// What a control in the HUD presented, drawn in its own attachment.
+private struct HUDPresentationPanel: View {
+    let presentation: RAVEImmersivePlayerPresentation
+    var body: some View {
+        if let content = presentation.content {
+            content
+                .padding(16)
+                .frame(width: ViewerHUDSpace.presentationWidth)
+                .fixedSize(horizontal: false, vertical: true)
+                .glassBackgroundEffect()
+        }
+    }
+}
+
 private struct HUDControlsKey: PreferenceKey {
     static var defaultValue: HUDControlsValue? { nil }
     static func reduce(value: inout HUDControlsValue?, nextValue: () -> HUDControlsValue?) {
@@ -554,7 +646,13 @@ private struct ViewerControls<Controls: View>: ViewModifier {
         content
             .preference(key: HUDControlsKey.self, value: HUDControlsValue(view: AnyView(controls), visible: visible))
             .overlay(alignment: .bottom) {
-                if portal?.isInHUD == true, visible { controls.padding(.bottom, 12) }
+                if let portal, portal.isInHUD, visible {
+                    controls
+                        // Their popovers go to the HUD's own panel (`presentation`).
+                        .environment(\.raveImmersivePlayerPresentation, portal.presentation)
+                        .coordinateSpace(.named(RAVEImmersivePlayerPresentation.coordinateSpace))
+                        .padding(.bottom, 12)
+                }
             }
     }
 }

@@ -1344,6 +1344,17 @@ in the screen's scale) and calls `fitSpatialContent` with that area in metres. A
 its own content to the HUD space (a forearm sleeve) uses `spaceDidOpen`, which
 hands it an empty entity in the space, and `spaceDidClose`; `returnToWindow()`
 leaves the HUD from code (a sleeve button), the way the bar's Return does.
+`barControl` puts the owner's own control in place of the bar's size slider
+(Hypnos's photo HUD: the picture's opacity). **Popovers from the owner's controls
+in the HUD** go through `ravePlayerPopover` to the portal's `presentation`, which
+the space draws in its own attachment over the right of the viewer (beside it was
+out of the eyes' reach in a head-following HUD), sized by angle
+(`presentationPointAngle`, 1 mrad a point), not the HUD's scale: at that scale the
+controls were too small to hit (device, 2026-11-14). A tap on the picture or the
+space closing dismisses it. A plain `.popover` there never shows.
+`showsMoveHandle` (default on) is the white drag handle above the viewer, which
+reads as stray window chrome over a picture that fills the HUD; `chromeFollowsControls`
+(default off) fades the bottom bar with the owner's `raveViewerControls(visible:)`.
 Don't move a RealityView through the HUD: one taken there and back drew white. Use a declared SwiftUI `Attachment` for HUD controls:
 runtime-created component attachments render but are absent from the simulator's
 XCUITest tree. The wrapper owns the window ornament and receives its content
