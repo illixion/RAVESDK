@@ -1326,7 +1326,13 @@ Native window actions cross this hosting boundary through `raveWindowShell`;
 immersive actions are on `raveViewerHUD`. Pass explicit values, never copy
 `EnvironmentValues` wholesale. Use the HUD space's phase while it owns the view.
 Window geometry requests must stop in HUD (photo navigation reapplies deferred
-aspect changes on return). Use a declared SwiftUI `Attachment` for HUD controls:
+aspect changes on return). RealityKit content that only draws in a window or
+directly in an immersive space (an `ImagePresentationComponent`'s spatial modes
+are transparent inside the attachment, device 2026-11-14) is lent to the HUD's
+space through `portal.spatialContent`; the space places it over the viewer's
+area (measured in the attachment, a sibling of the screen so it doesn't count
+in the screen's scale) and calls `fitSpatialContent` with that area in metres.
+Don't move a RealityView through the HUD: one taken there and back drew white. Use a declared SwiftUI `Attachment` for HUD controls:
 runtime-created component attachments render but are absent from the simulator's
 XCUITest tree. The wrapper owns the window ornament and receives its content
 through a preference: a native ornament inside the borrowed UIKit hierarchy

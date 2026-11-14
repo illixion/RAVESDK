@@ -13,6 +13,23 @@ public final class RAVEViewerHUDPortal {
     public fileprivate(set) var error: String?
     public var width: Float = 1
     public var offset = SIMD3<Float>(0, 0, -1.3)
+    /// RealityKit content that draws only in a window or directly in an
+    /// immersive space, never inside a SwiftUI attachment: an
+    /// `ImagePresentationComponent`'s spatial modes show nothing in the HUD's
+    /// attachment (device, 2026-11-14). While the viewer is in the HUD, the
+    /// space shows this entity over the viewer's area and calls
+    /// `fitSpatialContent` with that area's size. Setting it to nil, or the
+    /// HUD closing, takes it out of the space; the owner re-adopts it.
+    public var spatialContent: Entity?
+    /// Scales `spatialContent` into a box of the given size, in metres (x by
+    /// y), centred on its origin. Called from the space's RealityView update,
+    /// so observable entity state it reads keeps it current.
+    @ObservationIgnored public var fitSpatialContent: (@MainActor (Entity, SIMD2<Float>) -> Void)?
+    /// A tap on the viewer's area while `spatialContent` is shown. A clear
+    /// SwiftUI view there takes no taps on visionOS, so the space puts a tap
+    /// plane 5 mm behind the attachment, in front of the content: place the
+    /// content further back than that (`fitSpatialContent` sets its position).
+    @ObservationIgnored public var onSpatialContentTap: (@MainActor () -> Void)?
     public fileprivate(set) var openSpace: OpenImmersiveSpaceAction?
     public fileprivate(set) var dismissSpace: DismissImmersiveSpaceAction?
     /// The window still owns scene actions and geometry while its view is lent.
@@ -349,6 +366,14 @@ public struct RAVEViewerHUDScene: SwiftUI.Scene {
 private struct ViewerHUDSpace: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var dragOrigin: SIMD3<Float>?
+    /// The viewer's frame and the attachment's size, in its points: where
+    /// lent spatial content goes.
+    @State private var mountFrame: CGRect = .zero
+    @State private var contentSize: CGSize = .zero
+    private static let screenName = "rave.hud.screen"
+    private static let spatialName = "rave.hud.spatial"
+    private static let tapName = "rave.hud.spatial.tap"
+    private static let contentSpace = "rave.hud.content"
     @Environment(\.dismissImmersiveSpace) private var dismissSpace
     var body: some View {
         Group {
@@ -357,24 +382,47 @@ private struct ViewerHUDSpace: View {
                     let head = AnchorEntity(.head)
                     head.anchoring.trackingMode = .continuous
                     guard let screen = attachments.entity(for: "viewer") else { return }
+                    screen.name = Self.screenName
                     screen.position = portal.offset
                     head.addChild(screen)
+                    // A sibling of the screen, not a child: the screen's visual
+                    // bounds set its scale, and lent content would count in them.
+                    let spatial = Entity()
+                    spatial.name = Self.spatialName
+                    head.addChild(spatial)
+                    let tap = Entity()
+                    tap.name = Self.tapName
+                    tap.components.set(InputTargetComponent())
+                    tap.isEnabled = false
+                    head.addChild(tap)
                     content.add(head)
                 } update: { content, _ in
                     guard let head = content.entities.first,
-                          let screen = head.children.first else { return }
+                          let screen = head.children.first(where: { $0.name == Self.screenName }),
+                          let spatial = head.children.first(where: { $0.name == Self.spatialName }),
+                          let tap = head.children.first(where: { $0.name == Self.tapName }) else { return }
                     screen.position = portal.offset
                     // Attachments use points at a fixed physical scale. Use their
                     // measured bounds so the chosen width is independent of DPI.
                     let bounds = screen.visualBounds(relativeTo: screen)
                     if bounds.extents.x > 0 { screen.scale = SIMD3(repeating: portal.width / bounds.extents.x) }
+                    placeSpatialContent(portal, in: spatial, tap: tap, screen: screen, bounds: bounds)
                 } attachments: {
                     Attachment(id: "viewer") {
                         hudContent(portal)
                     }
                 }
+                .gesture(TapGesture().targetedToAnyEntity().onEnded { value in
+                    if value.entity.name == Self.tapName { portal.onSpatialContentTap?() }
+                })
                 .onChange(of: scenePhase, initial: true) { _, phase in portal.hudPhase = phase }
-                .onDisappear { portal.restore() }
+                .onDisappear {
+                    // Hand lent content back before the viewer returns.
+                    if let lent = portal.spatialContent, lent.parent?.name == Self.spatialName {
+                        lent.removeFromParent()
+                    }
+                    portal.restore()
+                }
             }
         }
     }
@@ -394,6 +442,7 @@ private struct ViewerHUDSpace: View {
                 }.onEnded { _ in dragOrigin = nil })
             ViewerHUDMount(portal: portal)
                 .frame(width: portal.size.width, height: portal.size.height)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.contentSpace)) } action: { mountFrame = $0 }
             HStack {
                 Button("Return to Window", systemImage: "rectangle.on.rectangle") {
                     Task { await portal.returnToWindow(dismiss: dismissSpace) }
@@ -409,8 +458,38 @@ private struct ViewerHUDSpace: View {
             .padding(12)
             .glassBackgroundEffect()
         }
+        .coordinateSpace(.named(Self.contentSpace))
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSize = $0 }
     }
 
+    /// Puts the portal's lent content over the viewer's area of the
+    /// attachment, at the screen's scale, and lets its owner fit it there.
+    @MainActor
+    private func placeSpatialContent(_ portal: RAVEViewerHUDPortal, in spatial: Entity, tap: Entity, screen: Entity, bounds: BoundingBox) {
+        let lent = portal.spatialContent
+        for child in Array(spatial.children) where child !== lent { child.removeFromParent() }
+        tap.isEnabled = false
+        guard let lent, contentSize.width > 0, mountFrame.width > 0, bounds.extents.x > 0 else { return }
+        if lent.parent !== spatial {
+            lent.removeFromParent()
+            spatial.addChild(lent)
+        }
+        // The attachment's local metres span its whole content, leading edge
+        // at bounds.min.x and top at bounds.max.y.
+        let metresPerPoint = bounds.extents.x / Float(contentSize.width)
+        let centre = SIMD3<Float>(
+            bounds.min.x + Float(mountFrame.midX) * metresPerPoint,
+            bounds.max.y - Float(mountFrame.midY) * metresPerPoint,
+            bounds.center.z
+        )
+        spatial.position = screen.position + screen.scale * centre
+        spatial.scale = screen.scale
+        let box = SIMD2(Float(mountFrame.width), Float(mountFrame.height)) * metresPerPoint
+        portal.fitSpatialContent?(lent, box)
+        tap.position = spatial.position - SIMD3(0, 0, 0.005)
+        tap.components.set(CollisionComponent(shapes: [.generateBox(size: SIMD3(box.x * screen.scale.x, box.y * screen.scale.y, 0.001))]))
+        tap.isEnabled = portal.onSpatialContentTap != nil
+    }
 }
 
 public struct RAVEViewerHUDButton: View {
