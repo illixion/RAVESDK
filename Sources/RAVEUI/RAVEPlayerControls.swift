@@ -747,7 +747,24 @@ private struct PlayerTimelineContent: View, Equatable {
             let position = state.clampedTime(scrubSeconds ?? state.currentTime)
             HStack(spacing: 10) {
                 Text(state.isSeekable ? RAVEPlayerControlState.timecode(position) : "–:––")
-                #if !os(tvOS)
+                #if os(visionOS)
+                HoldToScrubSlider(
+                    position: position, duration: state.isSeekable ? state.duration : 1,
+                    isEnabled: state.isSeekable,
+                    scrubSeconds: $scrubSeconds, isScrubbing: $isScrubbing,
+                    onChange: { onInteraction() },
+                    onEditingChanged: { editing in
+                        onInteraction()
+                        onScrubbingChanged(editing || isAccessoryScrolling)
+                        if !editing, let target = scrubSeconds {
+                            seek(state.clampedTime(target))
+                            scrubSeconds = nil
+                        }
+                    }
+                )
+                .background { if state.isSeekable { marks(state) } }
+                .overlay { if state.isSeekable { markedRangeTrack(state) } }
+                #elseif !os(tvOS)
                 Slider(value: Binding(
                     get: { position },
                     set: { scrubSeconds = $0; onInteraction() }
@@ -763,9 +780,6 @@ private struct PlayerTimelineContent: View, Equatable {
                 .disabled(!state.isSeekable)
                 .accessibilityLabel("Playback position")
                 .background { if state.isSeekable { marks(state) } }
-                #if os(visionOS)
-                .overlay { if state.isSeekable { markedRangeTrack(state) } }
-                #endif
                 #else
                 ProgressView(value: position, total: state.isSeekable ? state.duration : 1)
                     .accessibilityLabel("Playback position")
@@ -1040,6 +1054,80 @@ private struct RAVEVolumePopover: View {
         .fixedSize()
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+    }
+}
+#endif
+
+
+#if os(visionOS)
+/// The scrubber on visionOS: a press has to be held for a moment before the
+/// playhead follows it. The system slider took a pinch at once, so reaching for
+/// Pause near it moved the playhead instead. A quick tap does nothing here.
+private struct HoldToScrubSlider: View {
+    let position: Double
+    let duration: Double
+    let isEnabled: Bool
+    @Binding var scrubSeconds: Double?
+    @Binding var isScrubbing: Bool
+    let onChange: () -> Void
+    let onEditingChanged: (Bool) -> Void
+
+    /// How long the press is held before it grabs the playhead.
+    static let holdDuration: Double = 0.4
+
+    /// True from the end of the hold until the press lifts: the knob grows.
+    @GestureState private var held = false
+
+    var body: some View {
+        GeometryReader { geometry in
+            let width = max(geometry.size.width, 1)
+            let fraction = duration > 0 ? min(max(position / duration, 0), 1) : 0
+            ZStack(alignment: .leading) {
+                Capsule().fill(.secondary.opacity(0.3)).frame(height: 8)
+                Capsule().fill(.primary.opacity(0.8)).frame(width: max(8, width * fraction), height: 8)
+                Circle()
+                    .fill(.white)
+                    .frame(width: held || isScrubbing ? 26 : 18, height: held || isScrubbing ? 26 : 18)
+                    .shadow(radius: 2)
+                    .offset(x: width * fraction - (held || isScrubbing ? 13 : 9))
+                    .animation(.easeOut(duration: 0.15), value: held || isScrubbing)
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                LongPressGesture(minimumDuration: Self.holdDuration, maximumDistance: 20)
+                    .sequenced(before: DragGesture(minimumDistance: 0))
+                    .updating($held) { value, state, _ in
+                        if case .second(true, _) = value { state = true }
+                    }
+                    .onChanged { value in
+                        guard case .second(true, let drag?) = value else { return }
+                        if !isScrubbing { isScrubbing = true; onEditingChanged(true) }
+                        scrubSeconds = duration * min(max(drag.location.x / width, 0), 1)
+                        onChange()
+                    }
+                    .onEnded { _ in finish() }
+            )
+            .onChange(of: held) { _, nowHeld in if !nowHeld { finish() } }
+        }
+        .frame(height: 32)
+        .opacity(isEnabled ? 1 : 0.5)
+        .allowsHitTesting(isEnabled)
+        .accessibilityElement()
+        .accessibilityLabel("Playback position")
+        .accessibilityValue(RAVEPlayerControlState.timecode(position))
+        .accessibilityAdjustableAction { direction in
+            let step = 10.0
+            let target = position + (direction == .increment ? step : -step)
+            scrubSeconds = min(max(target, 0), duration)
+            onEditingChanged(false)
+        }
+    }
+
+    private func finish() {
+        guard isScrubbing else { return }
+        isScrubbing = false
+        onEditingChanged(false)
     }
 }
 #endif
