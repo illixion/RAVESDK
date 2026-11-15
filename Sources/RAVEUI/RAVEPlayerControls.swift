@@ -656,17 +656,39 @@ private struct PlayerTimelineRow: View {
     let onScrubbingChanged: (Bool) -> Void
 
     var body: some View {
-        if let refresh = clock?.refresh {
-            // A timebase SwiftUI can't observe: read on a schedule.
-            TimelineView(.periodic(from: .now, by: refresh / .seconds(1))) { _ in content }
+        if clock == nil {
+            content(state)
         } else {
-            content
+            // A layout firewall. The strip lays out around a still copy of
+            // the row (the bar's state without the playhead, hidden), and the
+            // moving row is drawn over it: an overlay never changes its
+            // parent's size, so a new playhead lays out this row alone. In
+            // the layout it re-ran the strip's whole layout, and with it the
+            // six rows `ViewThatFits` measures, 35-50 ms on the Vision Pro
+            // for each step of the playhead: in the HUD, a stall a second
+            // that the forearm remote and the follow showed (2026-11-15).
+            content(state, scrubSeconds: .constant(nil), isScrubbing: .constant(false))
+                .hidden()
+                .accessibilityHidden(true)
+                .overlay { moving }
         }
     }
 
-    private var content: some View {
-        PlayerTimelineContent(state: shown, showsRemaining: showsRemaining, scrubSeconds: $scrubSeconds,
-                              isScrubbing: $isScrubbing, isAccessoryScrolling: isAccessoryScrolling, seek: seek,
+    @ViewBuilder private var moving: some View {
+        if let refresh = clock?.refresh {
+            // A timebase SwiftUI can't observe: read on a schedule.
+            TimelineView(.periodic(from: .now, by: refresh / .seconds(1))) { _ in content(shown) }
+        } else {
+            content(shown)
+        }
+    }
+
+    /// The row for `state`; the still copy passes bindings that never
+    /// change, so a drag doesn't reach the strip's layout either.
+    private func content(_ state: RAVEPlayerControlState, scrubSeconds: Binding<Double?>? = nil,
+                         isScrubbing: Binding<Bool>? = nil) -> some View {
+        PlayerTimelineContent(state: state, showsRemaining: showsRemaining, scrubSeconds: scrubSeconds ?? $scrubSeconds,
+                              isScrubbing: isScrubbing ?? $isScrubbing, isAccessoryScrolling: isAccessoryScrolling, seek: seek,
                               onInteraction: onInteraction, onScrubbingChanged: onScrubbingChanged)
             .equatable()
     }
