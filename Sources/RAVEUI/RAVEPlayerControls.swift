@@ -1075,40 +1075,59 @@ private struct HoldToScrubSlider: View {
     /// How long the press is held before it grabs the playhead.
     static let holdDuration: Double = 0.4
 
-    /// True from the end of the hold until the press lifts: the knob grows.
-    @GestureState private var held = false
+    /// True while a press is down (gaze and pinch, or a touch), armed or not.
+    @GestureState private var pressing = false
+    /// The hold has completed: the knob follows the press until it lifts.
+    @State private var armed = false
+    @State private var armTask: Task<Void, Never>?
+    /// Where the playhead was, and how far the press had travelled, when it armed.
+    @State private var armBase = 0.0
+    @State private var armTranslation = 0.0
+    @State private var latestTranslation = 0.0
 
     var body: some View {
         GeometryReader { geometry in
             let width = max(geometry.size.width, 1)
             let fraction = duration > 0 ? min(max(position / duration, 0), 1) : 0
+            let grown = armed || isScrubbing
             ZStack(alignment: .leading) {
                 Capsule().fill(.secondary.opacity(0.3)).frame(height: 8)
                 Capsule().fill(.primary.opacity(0.8)).frame(width: max(8, width * fraction), height: 8)
                 Circle()
                     .fill(.white)
-                    .frame(width: held || isScrubbing ? 26 : 18, height: held || isScrubbing ? 26 : 18)
+                    .frame(width: grown ? 26 : 18, height: grown ? 26 : 18)
                     .shadow(radius: 2)
-                    .offset(x: width * fraction - (held || isScrubbing ? 13 : 9))
-                    .animation(.easeOut(duration: 0.15), value: held || isScrubbing)
+                    .offset(x: width * fraction - (grown ? 13 : 9))
+                    .animation(.easeOut(duration: 0.15), value: grown)
             }
-            .frame(maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
+            .hoverEffect(.highlight)
+            // A plain drag that arms itself after the hold: sequencing a long
+            // press before a drag did not register with gaze and pinch.
             .gesture(
-                LongPressGesture(minimumDuration: Self.holdDuration, maximumDistance: 20)
-                    .sequenced(before: DragGesture(minimumDistance: 0))
-                    .updating($held) { value, state, _ in
-                        if case .second(true, _) = value { state = true }
-                    }
+                DragGesture(minimumDistance: 0)
+                    .updating($pressing) { _, state, _ in state = true }
                     .onChanged { value in
-                        guard case .second(true, let drag?) = value else { return }
-                        if !isScrubbing { isScrubbing = true; onEditingChanged(true) }
-                        scrubSeconds = duration * min(max(drag.location.x / width, 0), 1)
-                        onChange()
+                        latestTranslation = value.translation.width
+                        if armed {
+                            scrubSeconds = min(max(armBase + duration * (latestTranslation - armTranslation) / width, 0), duration)
+                            onChange()
+                        } else if armTask == nil {
+                            armTask = Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(Self.holdDuration))
+                                guard !Task.isCancelled else { return }
+                                armed = true
+                                armBase = position
+                                armTranslation = latestTranslation
+                                isScrubbing = true
+                                onEditingChanged(true)
+                            }
+                        }
                     }
-                    .onEnded { _ in finish() }
+                    .onEnded { _ in release() }
             )
-            .onChange(of: held) { _, nowHeld in if !nowHeld { finish() } }
+            .onChange(of: pressing) { _, down in if !down { release() } }
         }
         .frame(height: 32)
         .opacity(isEnabled ? 1 : 0.5)
@@ -1122,6 +1141,15 @@ private struct HoldToScrubSlider: View {
             scrubSeconds = min(max(target, 0), duration)
             onEditingChanged(false)
         }
+    }
+
+    /// The press lifted (or was taken away): a hold that never completed does nothing.
+    private func release() {
+        armTask?.cancel()
+        armTask = nil
+        guard armed else { return }
+        armed = false
+        finish()
     }
 
     private func finish() {
