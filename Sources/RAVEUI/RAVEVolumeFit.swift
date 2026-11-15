@@ -112,14 +112,34 @@ public struct RAVEVolumeFit: Equatable, Sendable {
     /// entity's own position, so the position is reset before measuring. (The
     /// copy this was lifted from reset only the scale, so each call measured the
     /// previous call's placement and every second call put the model back.)
+    ///
+    /// `volume` is in scene space, as `content.convert(proxy.frame(in: .local),
+    /// from: .local, to: .scene)` gives it. It is moved into the entity's parent's
+    /// space before fitting, since that is where the position is set: a volumetric
+    /// RealityView's content root is not at the scene's origin (in a visionOS 27
+    /// volume the scene's box ran 0 to 0.6 m deep while the root sat at its
+    /// middle), and centring a footprint in the wrong space pushed AnythingUSDZ's
+    /// model half out of its volume (2026-11-15).
+    ///
+    /// `yaw` (radians about the vertical axis, see `RAVEModelTurnControls`) turns
+    /// the entity first, so the fit measures the turned model: it stays inside the
+    /// volume and on its floor whichever way it faces. `nil` leaves the
+    /// orientation as it is.
     @MainActor
     @discardableResult
     public static func apply(to entity: Entity, in volume: BoundingBox, size: RAVEModelSize,
-                             anchor: Anchor = .origin) -> RAVEVolumeFit {
+                             anchor: Anchor = .origin, yaw: Float? = nil) -> RAVEVolumeFit {
+        if let yaw { entity.orientation = simd_quatf(angle: yaw, axis: [0, 1, 0]) }
         entity.scale = .one
         entity.position = .zero
+        var space = volume
+        if let parent = entity.parent {
+            let a = parent.convert(position: volume.min, from: nil)
+            let b = parent.convert(position: volume.max, from: nil)
+            space = BoundingBox(min: pointwiseMin(a, b), max: pointwiseMax(a, b))
+        }
         let model = entity.visualBounds(relativeTo: entity.parent)
-        let fit = compute(model: model, volume: volume, size: size, anchor: anchor)
+        let fit = compute(model: model, volume: space, size: size, anchor: anchor)
         entity.scale = SIMD3<Float>(repeating: fit.scale)
         entity.position = fit.position
         return fit
@@ -144,6 +164,9 @@ public struct RAVEModelSizePicker: View {
                 ForEach(RAVEModelSize.allCases) { Text($0.label).tag($0) }
             }
             .pickerStyle(.menu)
+            // An ornament offers little width; without this the label wrapped a
+            // letter per line beside other controls (AnythingUSDZ's volume, 2026-11-15).
+            .fixedSize()
 
             if let fit {
                 Text(Self.length(fit.drawnHeight))
