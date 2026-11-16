@@ -499,6 +499,40 @@ public final class Pseudo3DStereoEngine {
         pump?.updateConfig(makePumpConfig())
     }
 
+    // MARK: Motion parallax
+
+    /// The farthest a viewer offset is drawn, in half eye spacings: at 1.5 the
+    /// eye farther from the middle is drawn 2.5 eye-shifts out, and the strip
+    /// of background a near outline uncovers is 2.5 times as wide in it. The
+    /// picture's sides are cropped for this much while parallax is on.
+    public static let viewerOffsetReach: Float = 1.5
+
+    /// Motion parallax for AI 3D: where the wearer's head is, sideways, from
+    /// where the picture is made for, in half eye spacings (+ = to the
+    /// picture's right, as the wearer sees it). Content behind the glass then
+    /// follows the head, as a scene behind a window does; without it the whole
+    /// scene turns with the wearer. Only a host that knows the head's place
+    /// can send it, which on visionOS means an immersive space: a window is
+    /// never told where the wearer is. nil turns parallax off (and gives back
+    /// the part of the picture's sides it had cropped). Values are limited to
+    /// `viewerOffsetReach`; send them as often as the head moves, small
+    /// changes are dropped here.
+    public func setViewerOffset(_ offset: Float?) {
+        guard let offset, offset.isFinite else {
+            guard viewerOffset != nil else { return }
+            viewerOffset = nil
+            pump?.updateConfig(makePumpConfig())
+            return
+        }
+        let limited = min(max(offset, -Self.viewerOffsetReach), Self.viewerOffsetReach)
+        // A hundredth of a half eye spacing is 0.3 mm of head movement.
+        if let viewerOffset, abs(viewerOffset - limited) < 0.01 { return }
+        viewerOffset = limited
+        pump?.updateConfig(makePumpConfig())
+    }
+
+    @ObservationIgnored private var viewerOffset: Float?
+
     /// The picture's aspect as shown (each eye's), once the pump knows it.
     public var pictureAspect: Float? {
         guard let size = knownVideoSize, size.width > 0, size.height > 0 else { return nil }
@@ -507,6 +541,8 @@ public final class Pseudo3DStereoEngine {
 
     /// Puts the plane back in its view and fits it there again.
     public func reclaimPicture() {
+        // A window can't be told where the wearer is, so parallax ends with the loan.
+        setViewerOffset(nil)
         guard pictureLent, let entity = videoEntity else { pictureLent = false; return }
         pictureLent = false
         entity.removeFromParent()
@@ -842,6 +878,9 @@ public final class Pseudo3DStereoEngine {
         if let planeWidth = planeWidthMeters, planeWidth > 0.05 {
             strength *= min(1, Self.referencePlaneWidthMeters / planeWidth)
         }
+        // The user's Depth setting, within the range the slider offers.
+        let range = Pseudo3DSettings.depthAmountRange
+        strength *= Float(min(max(settings.depthAmount, range.lowerBound), range.upperBound))
         strength *= max(0, Self.strengthScale)
         Self.lastConfigured = (planeWidthMeters, strength, Float(settings.convergence))
         return StereoPump.Config(
@@ -851,7 +890,9 @@ public final class Pseudo3DStereoEngine {
             depthStrength: strength,
             convergence: Float(settings.convergence),
             mirror: isFlipped,
-            depthScale: 1 - chromeBlend
+            depthScale: 1 - chromeBlend,
+            viewerOffset: viewerOffset ?? 0,
+            viewerReach: viewerOffset == nil ? 0 : Self.viewerOffsetReach
         )
     }
 
