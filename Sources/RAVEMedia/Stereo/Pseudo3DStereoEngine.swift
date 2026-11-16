@@ -147,6 +147,7 @@ public final class Pseudo3DStereoEngine {
     /// The real-time model is loading off the main actor; the player waits.
     private var modelLoading = false
     private var isAnalysisHeld: Bool { analysisBuffering || depthBuffering || modelLoading }
+    @ObservationIgnored private var loggedHold = false
     /// See `Pseudo3DPreparation`. Observable, for the host's loading card.
     public private(set) var preparation: Pseudo3DPreparation?
     /// Bumped per load and teardown, so a model load that finishes after the
@@ -199,7 +200,12 @@ public final class Pseudo3DStereoEngine {
         UserDefaults.standard.set(history, forKey: modelLoadHistoryKey)
     }
     private func applyAnalysisHold() {
-        if isAnalysisHeld { player?.pause() }
+        let held = isAnalysisHeld
+        if held != loggedHold {
+            loggedHold = held
+            RAVEMediaLog.pipeline.info("Pseudo-3D hold \(held ? "on" : "off", privacy: .public) (analysis \(self.analysisBuffering, privacy: .public), depth \(self.depthBuffering, privacy: .public), model \(self.modelLoading, privacy: .public)), intends to play \(self.intendsToPlay, privacy: .public)")
+        }
+        if held { player?.pause() }
         else if intendsToPlay, isRoomActive { player?.play() }
         reportPlaybackState()
     }
@@ -1041,7 +1047,13 @@ public final class Pseudo3DStereoEngine {
                     self.involuntaryResumeCount = 0
                 } else if status == .paused, self.intendsToPlay, self.isRoomActive, self.resumesAfterInterruptions {
                     self.resumeAfterInvoluntaryPause()
-                } else if status == .paused, !self.resumesAfterInterruptions, !self.isAnalysisHeld {
+                } else if status == .paused, !self.resumesAfterInterruptions, !self.isAnalysisHeld,
+                          observed.timeControlStatus == .paused {
+                    // Still paused, and not by a hold: the viewer's pause (or
+                    // the system's). A hold that came and went before this
+                    // ran paused the player too, and has played it again by
+                    // now; taking that for the viewer's pause left the next
+                    // hold's end with nothing to resume (device, 2026-11-16).
                     self.intendsToPlay = false
                 }
             }
