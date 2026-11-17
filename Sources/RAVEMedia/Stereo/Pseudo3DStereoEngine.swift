@@ -238,6 +238,7 @@ public final class Pseudo3DStereoEngine {
         didSet {
             guard preferredMaximumResolution != oldValue, let playerItem else { return }
             playerItem.preferredMaximumResolution = preferredMaximumResolution
+            for copy in looper?.loopingPlayerItems ?? [] { copy.preferredMaximumResolution = preferredMaximumResolution }
             // The player keeps what it has buffered (up to a minute or more)
             // at the old size; a seek to the playhead drops it, and the new
             // cap shows within about a second (measured on Apple's HLS sample).
@@ -258,6 +259,22 @@ public final class Pseudo3DStereoEngine {
     private var endObserver: NSObjectProtocol?
     private var failureObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
+    /// A looping file plays through `AVPlayerLooper`: copies of the item
+    /// queued back to back, so each pass starts on a fresh item with no seek
+    /// and no gap, however short the clip. Seeking back from the end left
+    /// visionOS 27's player waiting for good on a server's file about one
+    /// loop in four (Hypnos, 2026-11-16), and paused the picture at every
+    /// seam. Each copy has its own frame output and source, attached before
+    /// it plays; `loopSource` follows the one playing, under the pump and
+    /// interpolator. HLS seeks back instead (the equalizer's stream path
+    /// follows one item).
+    @ObservationIgnored private var looper: AVPlayerLooper?
+    @ObservationIgnored private var loopCopySources: [ObjectIdentifier: AVPlayerFrameSource] = [:]
+    @ObservationIgnored private var loopObservations: [NSKeyValueObservation] = []
+    @ObservationIgnored private var loopSource: LoopCopyFrameSource?
+    /// A seek asked for before the looper queued its first copy (the
+    /// resume position of an engage): applied once that copy is current.
+    @ObservationIgnored private var pendingLoopSeek: Double?
     private var timeControlObservation: NSKeyValueObservation?
     /// Set by `play()`, cleared by `pause()`. visionOS pauses a player out
     /// from under its owner about a second after a window opens or a
@@ -364,8 +381,11 @@ public final class Pseudo3DStereoEngine {
     @ObservationIgnored public var startVolume: Float = 1
     /// Playback speed a newly made player plays at; `setRate` changes it live.
     @ObservationIgnored public var startRate: Float = 1
-    /// Restart at the top when playback reaches the end.
-    @ObservationIgnored public var loops = true
+    /// Restart at the top when playback reaches the end. Turned off while a
+    /// looper plays, the copy playing now is the last.
+    @ObservationIgnored public var loops = true {
+        didSet { if !loops { looper?.disableLooping() } }
+    }
     /// Put an interpolated frame between each two of a 24-60 fps mono source
     /// (Vergence's `InterpolatingFrameSource` with its GPU interpolator,
     /// `FlowMidFrameInterpolator`), before depth and warp, so both
@@ -1016,20 +1036,30 @@ public final class Pseudo3DStereoEngine {
             : AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": self.httpHeaderFields])
         let item = AVPlayerItem(asset: asset)
         item.applySpatialAudioPolicy(sceneIdentifier: self.spatialAudioSceneIdentifier)
-        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferMetalCompatibilityKey as String: true
-        ])
-        item.add(output)
+        let output = Self.makeVideoOutput()
 
-        let player = AVPlayer(playerItem: item)
+        let player: AVPlayer
+        let usesLooper = loops && url.pathExtension.lowercased() != "m3u8"
+        if usesLooper {
+            // The looper makes its copies once the asset has loaded;
+            // `prepareLoopCopies` dresses each as it appears. The template
+            // never plays: its output only stands in until the first copy.
+            let queue = AVQueuePlayer()
+            looper = AVPlayerLooper(player: queue, templateItem: item)
+            player = queue
+        } else {
+            item.add(output)
+            player = AVPlayer(playerItem: item)
+        }
         player.applySpatialAudioPolicy(for: asset, sceneIdentifier: self.spatialAudioSceneIdentifier)
         player.isMuted = startMuted
         player.volume = startVolume
-        // The equalizer, now the item has its player: an HLS item's sound is played in its place.
-        item.attachAudioEQ(player: player) { [weak self, weak item] result in
-            guard let self, let item, self.player?.currentItem === item else { return }
-            self.onAudioEQResult?(result)
+        if !usesLooper {
+            // The equalizer, now the item has its player: an HLS item's sound is played in its place.
+            item.attachAudioEQ(player: player) { [weak self, weak item] result in
+                guard let self, let item, self.player?.currentItem === item else { return }
+                self.onAudioEQResult?(result)
+            }
         }
         // `play()` starts at the default rate, so every resume keeps the speed.
         player.defaultRate = startRate
@@ -1041,24 +1071,44 @@ public final class Pseudo3DStereoEngine {
         onAnalysisPlayerChanged?(player)
 
         endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
-        ) { [weak self] _ in
+            forName: .AVPlayerItemDidPlayToEndTime, object: usesLooper ? nil : item, queue: .main
+        ) { [weak self] note in
+            guard let ended = (note.object as? AVPlayerItem).map(ObjectIdentifier.init) else { return }
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, self.isOwnItem(ended) else { return }
                 // Non-looping (slideshow clip longer than the dwell interval):
                 // park on the last frame and let the caller time the advance.
                 guard self.loops else {
                     self.reportPlaybackState()
                     return
                 }
+                // The looper starts the next copy itself; only HLS seeks back.
+                guard self.looper == nil else { return }
                 self.seek(to: 0)
                 if self.isRoomActive { self.play() }
             }
         }
+        // Any copy of a looping item can fail mid-play.
         failureObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.onPlaybackError?() }
+            forName: .AVPlayerItemFailedToPlayToEndTime, object: usesLooper ? nil : item, queue: .main
+        ) { [weak self] note in
+            guard let failed = (note.object as? AVPlayerItem).map(ObjectIdentifier.init) else { return }
+            MainActor.assumeIsolated {
+                guard let self, self.isOwnItem(failed) else { return }
+                self.onPlaybackError?()
+            }
+        }
+        if let looper {
+            loopObservations.append(looper.observe(\.loopingPlayerItems, options: [.initial, .new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in self?.prepareLoopCopies() }
+            })
+            // Each pass is the next copy: follow it.
+            loopObservations.append(player.observe(\.currentItem, options: [.new]) { [weak self] observed, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.player === observed else { return }
+                    self.followCurrentLoopCopy()
+                }
+            })
         }
         // Load failures (bad URL/auth/TLS/container) set item.status = .failed
         // without ever firing FailedToPlayToEndTime — observe it so the caller's
@@ -1123,7 +1173,16 @@ public final class Pseudo3DStereoEngine {
         // work at any speed (StereoPump's frame cap).
         // An HDR picture switches the output to half float at its first frame,
         // so its eyes are drawn and handed over in 10 bits, not 8.
-        let playerSource = AVPlayerFrameSource(output: output, item: item, upgradesForHDR: true)
+        let playerSource: any LookaheadFrameSource
+        if looper != nil {
+            let loop = LoopCopyFrameSource(AVPlayerFrameSource(output: output, item: item))
+            loopSource = loop
+            playerSource = loop
+            // The copies may have been made already.
+            followCurrentLoopCopy()
+        } else {
+            playerSource = AVPlayerFrameSource(output: output, item: item, upgradesForHDR: true)
+        }
         let frameSource = interpolating(playerSource, packedStereo: packedStereo)
         showsDoubledFrames = frameSource is InterpolatingFrameSource
         doublingLimit = (frameSource as? InterpolatingFrameSource)?.highestSourceFrameRate
@@ -1191,6 +1250,9 @@ public final class Pseudo3DStereoEngine {
         guard let player, let item = player.currentItem,
               let asset = item.asset as? AVURLAsset else { return }
         item.applySpatialAudioPolicy(sceneIdentifier: identifier)
+        for copy in looper?.loopingPlayerItems ?? [] where copy !== item {
+            copy.applySpatialAudioPolicy(sceneIdentifier: identifier)
+        }
         player.applySpatialAudioPolicy(for: asset, sceneIdentifier: identifier)
     }
 
@@ -1513,6 +1575,10 @@ public final class Pseudo3DStereoEngine {
     }
 
     public func seek(to seconds: Double) {
+        if looper != nil, player?.currentItem == nil {
+            pendingLoopSeek = seconds
+            return
+        }
         player?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
                      toleranceBefore: .zero, toleranceAfter: .zero)
     }
@@ -1643,6 +1709,75 @@ public final class Pseudo3DStereoEngine {
         return CACurrentMediaTime()
     }
 
+    // MARK: Looping through copies
+
+    private static func makeVideoOutput() -> AVPlayerItemVideoOutput {
+        AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ])
+    }
+
+    /// The loaded item, or one of the looper's copies of it.
+    private func isOwnItem(_ id: ObjectIdentifier) -> Bool {
+        id == playerItem.map(ObjectIdentifier.init) || loopCopySources[id] != nil
+    }
+
+    /// Gives each copy the looper has made the spatial-audio policy, the
+    /// picture cap, the equalizer, a failure watch and its own frame output
+    /// and source, before it plays. An HDR picture's source moves its copy
+    /// to half float at the copy's first frame, so a copy's first pass may
+    /// start with a few 8-bit frames; copies are reused, so only once.
+    private func prepareLoopCopies() {
+        guard let looper, let player else { return }
+        if looper.status == .failed {
+            let code = looper.error.map { "\(($0 as NSError).domain) \(($0 as NSError).code)" } ?? "-"
+            RAVEMediaLog.pipeline.error("Pseudo-3D looper failed [\(code, privacy: .public)]")
+            onPlaybackError?()
+            return
+        }
+        for copy in looper.loopingPlayerItems where loopCopySources[ObjectIdentifier(copy)] == nil {
+            copy.applySpatialAudioPolicy(sceneIdentifier: spatialAudioSceneIdentifier)
+            copy.preferredMaximumResolution = preferredMaximumResolution
+            copy.attachAudioEQ(player: player) { [weak self, weak copy] result in
+                guard let self, let copy, self.player?.currentItem === copy else { return }
+                self.onAudioEQResult?(result)
+            }
+            loopObservations.append(copy.observe(\.status, options: [.new]) { [weak self] observed, _ in
+                guard observed.status == .failed else { return }
+                let message = observed.error?.localizedDescription ?? "unknown error"
+                let id = ObjectIdentifier(observed)
+                Task { @MainActor [weak self] in
+                    guard let self, self.loopCopySources[id] != nil else { return }
+                    RAVEMediaLog.pipeline.error("Pseudo-3D loop item failed for \(self.loadedURL?.redactedForLogging ?? "?", privacy: .public): \(message, privacy: .public)")
+                    self.onPlaybackError?()
+                }
+            })
+            let output = Self.makeVideoOutput()
+            copy.add(output)
+            loopCopySources[ObjectIdentifier(copy)] = AVPlayerFrameSource(output: output, item: copy, upgradesForHDR: true)
+        }
+        followCurrentLoopCopy()
+    }
+
+    /// The item, its output and the pump's source follow the copy playing
+    /// now. The pump and interpolator stay; they take the new pass as they
+    /// take a seek (a new `sequence`).
+    private func followCurrentLoopCopy() {
+        guard looper != nil, let current = player?.currentItem,
+              let source = loopCopySources[ObjectIdentifier(current)] else { return }
+        if current !== playerItem {
+            playerItem = current
+            videoOutput = source.videoOutput
+            loopSource?.follow(source)
+            reportPlaybackState()
+        }
+        if let pending = pendingLoopSeek {
+            pendingLoopSeek = nil
+            seek(to: pending)
+        }
+    }
+
     private func cleanupPlayer() {
         testPump?.stop()
         testPump = nil
@@ -1665,7 +1800,19 @@ public final class Pseudo3DStereoEngine {
         setDepthBuffering(false)
         involuntaryResumeCount = 0
         player?.pause()
-        if let videoOutput { playerItem?.remove(videoOutput) }
+        looper?.disableLooping()
+        for copy in looper?.loopingPlayerItems ?? [] {
+            if let source = loopCopySources[ObjectIdentifier(copy)], copy.outputs.contains(source.videoOutput) {
+                copy.remove(source.videoOutput)
+            }
+        }
+        looper = nil
+        loopObservations.forEach { $0.invalidate() }
+        loopObservations = []
+        loopCopySources = [:]
+        loopSource = nil
+        pendingLoopSeek = nil
+        if let videoOutput, let playerItem, playerItem.outputs.contains(videoOutput) { playerItem.remove(videoOutput) }
         timeObserver = nil
         endObserver = nil
         failureObserver = nil
