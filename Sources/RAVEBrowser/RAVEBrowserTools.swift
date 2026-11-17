@@ -41,12 +41,17 @@ public enum RAVEBrowserTools {
         /// like a quiet one). An action's reply carries it in `events`, so a
         /// refused certificate is not mistaken for a page that loaded blank.
         public var loadProblem: (@MainActor () -> String?)?
+        /// The tab's pop-up guard, for the `popups` tool. Nil where the host
+        /// has none, and the tool then says so.
+        public var popups: RAVEPopupGuard?
 
         public init(driver: RAVEPageDriver, support: RAVEPageSupport? = nil,
-                    loadProblem: (@MainActor () -> String?)? = nil) {
+                    loadProblem: (@MainActor () -> String?)? = nil,
+                    popups: RAVEPopupGuard? = nil) {
             self.driver = driver
             self.support = support
             self.loadProblem = loadProblem
+            self.popups = popups
         }
     }
 
@@ -414,6 +419,36 @@ public enum RAVEBrowserTools {
                     support.answerNextDialog(accept ? .accept(text: arguments.string("text")) : .dismiss)
                     return EventsReply(armed: accept ? "the next dialog will be answered OK" : "the next dialog will be cancelled",
                                        events: support.events.filter { $0.kind == "dialog" }.suffix(10).map(\.text))
+                }
+            },
+
+            .command(o.name("popups"),
+                     "Pop-up windows the page tried to open without a click, which were blocked (an `events` line "
+                     + "`popupBlocked` says when). Lists them with an id each; pass `open` with an id, or `all`, to "
+                     + "open one as a new tab if you want it, for example when a link you clicked was meant to open "
+                     + "a window. Clicking opens pop-ups by itself: only unrequested ones are blocked.",
+                     parameters: [
+                        .string("open", "an id from the list, or \"all\", to open those pop-ups as tabs"),
+                     ] + context) { arguments in
+                try await run(arguments, resolve) { target in
+                    guard let guardian = target.popups else {
+                        throw DebugError.unavailable("this tab has no pop-up blocker", hint: "pop-ups open as usual here")
+                    }
+                    var note = "nothing opened"
+                    if let which = arguments.string("open") {
+                        if which == "all" {
+                            note = "opened \(guardian.openAll()) pop-up(s) as tabs"
+                        } else if let id = Int(which), guardian.open(id: id) {
+                            note = "opened pop-up \(id) as a tab and selected it"
+                        } else {
+                            throw DebugError.invalidArgument("no blocked pop-up \(which)",
+                                                             hint: "ids are in this tool's own list; a navigation clears them")
+                        }
+                    }
+                    let list = guardian.blocked.map { "\($0.id): \($0.url?.absoluteString ?? "blank") (from \($0.source))" }
+                    let unlisted = guardian.attempts - guardian.blocked.count
+                    return EventsReply(armed: note + (unlisted > 0 ? "; \(unlisted) other attempt(s) had no address to open" : ""),
+                                       events: list)
                 }
             },
 

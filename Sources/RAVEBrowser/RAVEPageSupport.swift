@@ -62,8 +62,8 @@ public final class RAVEPageSupport: RAVEPageFeature, RAVEPageEventHandler {
 
     public struct Event: Codable, Sendable, Equatable {
         public var sequence: Int
-        /// `dialog`, `download`, `fileChooser`, `newWindow`, `consoleError`,
-        /// `httpError`.
+        /// `dialog`, `download`, `fileChooser`, `newWindow`, `popupBlocked`,
+        /// `consoleError`, `httpError`.
         public var kind: String
         public var text: String
         public var time: Date
@@ -225,6 +225,10 @@ public final class RAVEPageSupport: RAVEPageFeature, RAVEPageEventHandler {
             }
         }
     }
+
+    /// Adds an event from a feature of the host's (a blocked pop-up), so the
+    /// next action's reply carries it with the ones this class records.
+    public func noteEvent(kind: String, _ text: String) { record(kind, text) }
 
     private func record(_ kind: String, _ text: String) {
         sequence += 1
