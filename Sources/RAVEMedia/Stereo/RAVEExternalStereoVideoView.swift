@@ -33,7 +33,6 @@ public struct RAVEExternalStereoVideoView: View {
     private let subtitles: StereoSubtitleFrame?
     private let interpolatesFrames: Bool
     private let speed: Double
-    private let recess: CGFloat
     private let sharedFields: SharedFieldProvider?
     private let onProcessingBuffering: ((Bool) -> Void)?
     private let onPerformance: ((StereoPerformance) -> Void)?
@@ -46,7 +45,6 @@ public struct RAVEExternalStereoVideoView: View {
                 subtitles: StereoSubtitleFrame? = nil,
                 interpolatesFrames: Bool = false,
                 speed: Double = 1,
-                recess: CGFloat = RAVEVideoPlane.viewRecess,
                 sharedFields: SharedFieldProvider? = nil,
                 onUnavailable: @escaping (Pseudo3DFailure?) -> Void,
                 onToggleChrome: @escaping () -> Void = {},
@@ -59,7 +57,6 @@ public struct RAVEExternalStereoVideoView: View {
         self.subtitles = subtitles
         self.interpolatesFrames = interpolatesFrames
         self.speed = speed
-        self.recess = recess
         self.sharedFields = sharedFields
         self.source = source
         self.settings = settings
@@ -91,9 +88,8 @@ public struct RAVEExternalStereoVideoView: View {
             .frame(depth: 0, alignment: .front)
             .gesture(SpatialTapGesture().targetedToAnyEntity().onEnded { _ in onToggleChrome() })
         }
-        // See RAVEVideoPlane.viewRecess. A host that finds the picture floating off its
-        // controls (the window's depth differs by what else it holds) passes its own.
-        .offset(z: recess)
+        // See RAVEVideoPlane.viewRecess.
+        .offset(z: RAVEVideoPlane.viewRecess)
         .onChange(of: ObjectIdentifier(source)) { _, _ in
             engine.interpolatesFrames = interpolatesFrames
             engine.sharedFields = sharedFields
