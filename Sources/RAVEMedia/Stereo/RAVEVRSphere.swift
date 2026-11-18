@@ -47,6 +47,14 @@ public final class RAVEVRSphere {
     public private(set) var framesShown = 0
     /// The packed frame's size in pixels, once one arrived.
     public private(set) var frameSize: CGSize?
+    /// Finds a fisheye's picture ellipse in the first frame (`FisheyeEllipseFit`)
+    /// when the format leaves it at `.inscribed`: circles and ovals on black
+    /// rarely touch the eye's edges. A host that set the ellipse by hand
+    /// passes a non-inscribed one and is left alone.
+    public var fitsFisheyeEllipse = true
+    /// The ellipse found in the picture, once one was.
+    public private(set) var fittedEllipse: EyeEllipse?
+    private var ellipseChecked = false
 
     private var material: ShaderGraphMaterial?
     private var meshProjection: VRProjection?
@@ -71,6 +79,11 @@ public final class RAVEVRSphere {
     /// Sets how the picture is laid out; rebuilds the mesh when the
     /// projection changes. A flat format shows nothing.
     public func setFormat(_ format: VRFormat?) async {
+        var format = format
+        if let fittedEllipse, let given = format, case .fisheye(_, .inscribed) = given.projection {
+            format?.projection = given.projection.withEllipse(fittedEllipse)
+        }
+        if format?.projection != self.format?.projection { ellipseChecked = fittedEllipse != nil }
         self.format = format
         guard let format, format.projection.isImmersive else {
             sphere.components.remove(ModelComponent.self)
@@ -112,6 +125,9 @@ public final class RAVEVRSphere {
     /// Shows `image` (a packed photo) on the sphere.
     public func show(image: CGImage) async throws {
         stopVideo()
+        fitEllipseIfNeeded(width: image.width, height: image.height) { region in
+            Self.luma(of: image, region: region)
+        }
         let resource = try await TextureResource(image: image, options: .init(semantic: .color))
         texture = nil
         frameSize = CGSize(width: image.width, height: image.height)
@@ -138,6 +154,8 @@ public final class RAVEVRSphere {
     /// Stops pulling frames and lets the texture go.
     public func stop() {
         stopVideo()
+        fittedEllipse = nil
+        ellipseChecked = false
         texture = nil
         textureResource = nil
         frameSize = nil
@@ -178,6 +196,7 @@ public final class RAVEVRSphere {
     private func upload(_ buffer: CVPixelBuffer) {
         guard let queue, let textureCache else { return }
         let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+        fitEllipseIfNeeded(width: width, height: height) { region in Self.luma(of: buffer, region: region) }
         if texture == nil || texture?.descriptor.width != width || texture?.descriptor.height != height {
             var descriptor = LowLevelTexture.Descriptor()
             descriptor.textureType = .type2D
@@ -217,6 +236,73 @@ public final class RAVEVRSphere {
         if framesShown == 1 {
             RAVEMediaLog.vr.info("VR sphere: first frame \(width, privacy: .public)×\(height, privacy: .public)")
         }
+    }
+
+    // MARK: Fisheye ellipse
+
+    /// Fits the left eye's picture ellipse once per fisheye format, from a
+    /// small grey copy of that eye, and rebuilds the mesh with it.
+    private func fitEllipseIfNeeded(width: Int, height: Int, luma: (CGRect) -> LumaPlane?) {
+        guard fitsFisheyeEllipse, !ellipseChecked, let format,
+              case .fisheye(_, let ellipse) = format.projection, ellipse == .inscribed else { return }
+        ellipseChecked = true
+        let region = format.eyeRegion(.left)
+        let rect = CGRect(x: CGFloat(region.offset.x) * CGFloat(width), y: CGFloat(region.offset.y) * CGFloat(height),
+                          width: CGFloat(region.scale.x) * CGFloat(width), height: CGFloat(region.scale.y) * CGFloat(height))
+        guard let plane = luma(rect), let found = FisheyeEllipseFit.fit(plane) else {
+            RAVEMediaLog.vr.info("VR sphere: no fisheye ellipse found, using the whole eye")
+            return
+        }
+        fittedEllipse = found
+        RAVEMediaLog.vr.info("VR sphere: fisheye ellipse centre \(found.centerX, format: .fixed(precision: 3), privacy: .public), \(found.centerY, format: .fixed(precision: 3), privacy: .public), radii \(found.radiusX, format: .fixed(precision: 3), privacy: .public) × \(found.radiusY, format: .fixed(precision: 3), privacy: .public)")
+        var refined = format
+        refined.projection = format.projection.withEllipse(found)
+        Task { await setFormat(refined) }
+    }
+
+    /// At most this many pixels along an eye's longer side for the fit.
+    private static let fitSide = 384
+
+    private static func luma(of buffer: CVPixelBuffer, region: CGRect) -> LumaPlane? {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return nil }
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let row = CVPixelBufferGetBytesPerRow(buffer)
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        return sample(region: region) { x, y in
+            let p = bytes + y * row + x * 4
+            return (Int(p[2]) * 3 + Int(p[1]) * 6 + Int(p[0])) / 10
+        }
+    }
+
+    private static func luma(of image: CGImage, region: CGRect) -> LumaPlane? {
+        guard let cropped = image.cropping(to: region.integral) else { return nil }
+        let scale = min(1, CGFloat(fitSide) / CGFloat(max(cropped.width, cropped.height)))
+        let w = max(16, Int(CGFloat(cropped.width) * scale)), h = max(16, Int(CGFloat(cropped.height) * scale))
+        var pixels = [UInt8](repeating: 0, count: w * h)
+        let drawn = pixels.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+            else { return false }
+            context.draw(cropped, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        return drawn ? LumaPlane(width: w, height: h, pixels: pixels) : nil
+    }
+
+    private static func sample(region: CGRect, luma: (Int, Int) -> Int) -> LumaPlane? {
+        let scale = min(1, CGFloat(fitSide) / max(region.width, region.height))
+        let w = max(16, Int(region.width * scale)), h = max(16, Int(region.height * scale))
+        var pixels = [UInt8](repeating: 0, count: w * h)
+        for y in 0 ..< h {
+            let sy = Int(region.minY + (CGFloat(y) + 0.5) / CGFloat(h) * region.height)
+            for x in 0 ..< w {
+                let sx = Int(region.minX + (CGFloat(x) + 0.5) / CGFloat(w) * region.width)
+                pixels[y * w + x] = UInt8(clamping: luma(sx, sy))
+            }
+        }
+        return LumaPlane(width: w, height: h, pixels: pixels)
     }
 
     // MARK: Material
