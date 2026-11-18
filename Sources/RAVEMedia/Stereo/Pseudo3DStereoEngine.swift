@@ -1441,6 +1441,15 @@ public final class Pseudo3DStereoEngine {
         return InterpolatingFrameSource(wrapping: source, interpolator: interpolator, thresholds: .flat)
     }
 
+    /// Changes how a packed stereo video's frames are cropped (arrangement,
+    /// half or full, eye order) while it plays: the next frame shows it, with
+    /// no reload. A video that isn't playing as packed stereo is left alone.
+    public func setPackedStereo(_ layout: PackedStereoLayout) {
+        guard packedLayout != nil, packedLayout != layout else { return }
+        packedLayout = layout
+        pump?.setPackedLayout(layout)
+    }
+
     private func install(_ pump: StereoPump) {
         pump.gainGrids = gainGrids
         pump.onPerformance = performanceForwarder()
