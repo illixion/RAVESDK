@@ -22,6 +22,12 @@ public final class RAVEViewerHUDPortal {
     /// fills the HUD (Hypnos's photo HUD turns it off for Immersive
     /// RealityKit 3D, user 2026-11-14); Recenter still moves the HUD.
     public var showsMoveHandle = true
+    /// How much the HUD lags the head, 0 ... 1. 0 (the default) locks it
+    /// rigidly to the head; more lets it ease after the head's turns and
+    /// steps, by at most what the picture leaves free of the view, which
+    /// takes out the shake of walking. Needs head tracking; without it the
+    /// HUD stays locked.
+    public var stabilization: Float = 0
     /// The bar under the viewer shows only while the owner's controls do
     /// (`raveViewerControls(visible:)`), so it hides with them. Faded, not
     /// removed, so the HUD's layout doesn't move; it takes no input while hidden.
@@ -408,10 +414,12 @@ private struct ViewerHUDSpace: View {
     /// lent spatial content goes.
     @State private var mountFrame: CGRect = .zero
     @State private var contentSize: CGSize = .zero
+    @State private var follow = RAVEViewerHUDFollow()
     private static let screenName = "rave.hud.screen"
     private static let spatialName = "rave.hud.spatial"
     private static let tapName = "rave.hud.spatial.tap"
     private static let ownerName = "rave.hud.owner"
+    private static let anchorName = "rave.hud.anchor"
     private static let contentSpace = "rave.hud.content"
     private static let presentationName = "rave.hud.presentation"
     /// The panel's width in points: fixed, so it can be placed before it has
@@ -423,6 +431,7 @@ private struct ViewerHUDSpace: View {
             if let portal = RAVEViewerHUDPortal.active {
                 RealityView { content, attachments in
                     let head = AnchorEntity(.head)
+                    head.name = Self.anchorName
                     head.anchoring.trackingMode = .continuous
                     guard let screen = attachments.entity(for: "viewer") else { return }
                     screen.name = Self.screenName
@@ -439,13 +448,15 @@ private struct ViewerHUDSpace: View {
                     tap.isEnabled = false
                     head.addChild(tap)
                     content.add(head)
+                    content.add(follow.head)
                     let owner = Entity()
                     owner.name = Self.ownerName
                     content.add(owner)
                     portal.spaceDidOpen?(owner)
                 } update: { content, attachments in
-                    guard let head = content.entities.first,
-                          let screen = head.children.first(where: { $0.name == Self.screenName }),
+                    guard let anchor = content.entities.first(where: { $0.name == Self.anchorName }) else { return }
+                    let head = hudParent(portal, anchor: anchor)
+                    guard let screen = head.children.first(where: { $0.name == Self.screenName }),
                           let spatial = head.children.first(where: { $0.name == Self.spatialName }),
                           let tap = head.children.first(where: { $0.name == Self.tapName }) else { return }
                     screen.position = portal.offset
@@ -474,6 +485,7 @@ private struct ViewerHUDSpace: View {
                 })
                 .onChange(of: scenePhase, initial: true) { _, phase in portal.hudPhase = phase }
                 .onDisappear {
+                    follow.stop()
                     portal.presentation.dismiss()
                     portal.spaceDidClose?()
                     // Hand lent content back before the viewer returns.
@@ -485,6 +497,37 @@ private struct ViewerHUDSpace: View {
             }
         }
     }
+    /// What the HUD's parts hang from: the head anchor (rigid), or, with
+    /// stabilization on and head tracking running, the smoothed follow. The
+    /// parts keep their head-relative positions, so moving them is a reparent.
+    @MainActor
+    private func hudParent(_ portal: RAVEViewerHUDPortal, anchor: Entity) -> Entity {
+        guard portal.stabilization > 0 else {
+            follow.stop()
+            return move(from: follow.head, to: anchor)
+        }
+        follow.start()
+        if let scene = follow.head.scene {
+            follow.subscribe(to: scene) {
+                let portal = RAVEViewerHUDPortal.active
+                return RAVEViewerHUDFollow.lagLimits(
+                    offset: portal?.offset ?? SIMD3(0, 0, -1.3), width: portal?.width ?? 1,
+                    aspect: Float((portal?.size.width ?? 1) / max(portal?.size.height ?? 1, 1)),
+                    stabilization: portal?.stabilization ?? 0)
+            }
+        }
+        return follow.hasPose ? move(from: anchor, to: follow.head) : anchor
+    }
+
+    /// Reparents the HUD's parts when the one they hang from changes.
+    @MainActor
+    private func move(from old: Entity, to new: Entity) -> Entity {
+        for child in Array(old.children) where child.name.hasPrefix("rave.hud.") {
+            new.addChild(child)
+        }
+        return new
+    }
+
     /// The viewer, and under it one row laid out like a visionOS window's bar
     /// and the cinema HUD's (Hypnos): the white grab bar in the middle, the
     /// owner's control (`barControl`, else the size) on its left, Recenter and
