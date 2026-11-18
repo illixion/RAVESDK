@@ -36,6 +36,8 @@ public enum RAVEMediaLog {
     /// Depth for still pictures: the shared estimator's model loads, releases
     /// and timings.
     public static let stills = DebugLogger(subsystem: subsystem, category: "StillDepth")
+    /// VR video and photos on the sphere (`RAVEVRSphere`).
+    public static let vr = DebugLogger(subsystem: subsystem, category: "VR")
     /// HDR frame conversion and presentation.
     public static let hdr = DebugLogger(subsystem: subsystem, category: "HDR")
 
