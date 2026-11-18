@@ -42,7 +42,16 @@ public final class RAVEVRSphere {
     public private(set) var format: VRFormat?
     /// The eyes are swapped (a file that stores the right eye first).
     public var swapsEyes = false { didSet { if swapsEyes != oldValue { applyEyeRegions() } } }
-    public var radius: Float = 12 { didSet { sphere.scale = SIMD3(repeating: radius) } }
+    public var radius: Float = 12 { didSet { applyScale() } }
+
+    /// How the picture is shown: around the viewer, or as a flat 1 × 1 m
+    /// panel (scaled by its parent) looking into it (`VRViewport`), the
+    /// cinema's Big Screen for a VR video.
+    public enum Presentation: Hashable, Sendable {
+        case sphere
+        case panel(VRViewport)
+    }
+    public private(set) var presentation: Presentation = .sphere
     /// Frames shown since the player was set, for diagnostics.
     public private(set) var framesShown = 0
     /// The packed frame's size in pixels, once one arrived.
@@ -57,7 +66,12 @@ public final class RAVEVRSphere {
     private var ellipseChecked = false
 
     private var material: ShaderGraphMaterial?
-    private var meshProjection: VRProjection?
+    /// What the mesh was built for.
+    private var meshKey: MeshKey?
+    private struct MeshKey: Equatable {
+        var projection: VRProjection
+        var presentation: Presentation
+    }
     private var texture: LowLevelTexture?
     private var textureResource: TextureResource?
 
@@ -78,7 +92,7 @@ public final class RAVEVRSphere {
     public init() {
         entity.name = "rave-vr-sphere"
         sphere.name = "rave-vr-sphere-mesh"
-        sphere.scale = SIMD3(repeating: radius)
+        applyScale()
         entity.addChild(sphere)
     }
 
@@ -93,7 +107,7 @@ public final class RAVEVRSphere {
         self.format = format
         guard let format, format.projection.isImmersive else {
             sphere.components.remove(ModelComponent.self)
-            meshProjection = nil
+            meshKey = nil
             return
         }
         do {
@@ -108,26 +122,61 @@ public final class RAVEVRSphere {
             RAVEMediaLog.vr.error("VR sphere material failed: \(error.localizedDescription, privacy: .public)")
             return
         }
-        if meshProjection != format.projection {
-            guard let built = VRSphereMesh.make(for: format.projection) else { return }
-            var descriptor = MeshDescriptor(name: "vr-sphere")
-            descriptor.positions = MeshBuffer(built.positions)
-            // RealityKit's texture coordinates run bottom-up; the mesh's are
-            // the picture's own, top-down.
-            descriptor.textureCoordinates = MeshBuffer(built.eyeCoordinates.map { SIMD2($0.x, 1 - $0.y) })
-            descriptor.primitives = .triangles(built.indices)
-            do {
-                let mesh = try MeshResource.generate(from: [descriptor])
-                meshProjection = format.projection
+        guard rebuildMeshIfNeeded() else { return }
+        applyEyeRegions()
+    }
+
+    /// Shows the picture around the viewer, or as a panel looking into it.
+    /// A panel's view can change every frame of a drag: only its picture
+    /// coordinates are rebuilt, the material stays.
+    public func setPresentation(_ presentation: Presentation) {
+        var presentation = presentation
+        if case .panel(let view) = presentation, let projection = format?.projection {
+            presentation = .panel(view.clamped(to: projection))
+        }
+        guard presentation != self.presentation else { return }
+        self.presentation = presentation
+        applyScale()
+        _ = rebuildMeshIfNeeded()
+    }
+
+    private func applyScale() {
+        sphere.scale = presentation == .sphere ? SIMD3(repeating: radius) : SIMD3(repeating: 1)
+    }
+
+    /// Builds the mesh for the format and presentation if it isn't already;
+    /// false when it couldn't be.
+    private func rebuildMeshIfNeeded() -> Bool {
+        guard let projection = format?.projection, projection.isImmersive else { return false }
+        let key = MeshKey(projection: projection, presentation: presentation)
+        guard meshKey != key else { return true }
+        let built: VRSphereMesh? = switch presentation {
+        case .sphere: VRSphereMesh.make(for: projection)
+        case .panel(let view): VRSphereMesh.viewport(view, projection: projection)
+        }
+        guard let built else { return false }
+        var descriptor = MeshDescriptor(name: "vr-sphere")
+        descriptor.positions = MeshBuffer(built.positions)
+        // RealityKit's texture coordinates run bottom-up; the mesh's are
+        // the picture's own, top-down.
+        descriptor.textureCoordinates = MeshBuffer(built.eyeCoordinates.map { SIMD2($0.x, 1 - $0.y) })
+        descriptor.primitives = .triangles(built.indices)
+        do {
+            let mesh = try MeshResource.generate(from: [descriptor])
+            meshKey = key
+            if var model = sphere.components[ModelComponent.self] {
+                model.mesh = mesh
+                sphere.components.set(model)
+            } else {
                 // Black until a frame is bound: a model without a material
                 // draws RealityKit's purple stripes.
                 sphere.components.set(ModelComponent(mesh: mesh, materials: [Self.waitingMaterial]))
-            } catch {
-                RAVEMediaLog.vr.error("VR sphere mesh failed: \(error.localizedDescription, privacy: .public)")
-                return
             }
+            return true
+        } catch {
+            RAVEMediaLog.vr.error("VR sphere mesh failed: \(error.localizedDescription, privacy: .public)")
+            return false
         }
-        applyEyeRegions()
     }
 
     private static var waitingMaterial: UnlitMaterial {
@@ -177,7 +226,7 @@ public final class RAVEVRSphere {
         textureResource = nil
         frameSize = nil
         sphere.components.remove(ModelComponent.self)
-        meshProjection = nil
+        meshKey = nil
     }
 
     private func stopVideo() {
