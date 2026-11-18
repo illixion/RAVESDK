@@ -68,6 +68,12 @@ public final class RAVEVRSphere {
     private let device = MTLCreateSystemDefaultDevice()
     private lazy var queue = device?.makeCommandQueue()
     private var textureCache: CVMetalTextureCache?
+    /// Display-link ticks since the player was set without a frame shown,
+    /// and whether the reason was logged; a sphere that never gets a frame
+    /// says why once instead of staying silent.
+    private var ticksWithoutFrame = 0
+    private var reportedNoFrame = false
+    private var reportedUploadFailure = false
 
     public init() {
         entity.name = "rave-vr-sphere"
@@ -113,13 +119,21 @@ public final class RAVEVRSphere {
             do {
                 let mesh = try MeshResource.generate(from: [descriptor])
                 meshProjection = format.projection
-                sphere.components.set(ModelComponent(mesh: mesh, materials: []))
+                // Black until a frame is bound: a model without a material
+                // draws RealityKit's purple stripes.
+                sphere.components.set(ModelComponent(mesh: mesh, materials: [Self.waitingMaterial]))
             } catch {
                 RAVEMediaLog.vr.error("VR sphere mesh failed: \(error.localizedDescription, privacy: .public)")
                 return
             }
         }
         applyEyeRegions()
+    }
+
+    private static var waitingMaterial: UnlitMaterial {
+        var material = UnlitMaterial(color: .black)
+        material.faceCulling = .none
+        return material
     }
 
     /// Shows `image` (a packed photo) on the sphere.
@@ -141,6 +155,9 @@ public final class RAVEVRSphere {
         stopVideo()
         self.player = player
         framesShown = 0
+        ticksWithoutFrame = 0
+        reportedNoFrame = false
+        reportedUploadFailure = false
         guard player != nil else { return }
         if let device, textureCache == nil {
             CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
@@ -189,8 +206,37 @@ public final class RAVEVRSphere {
         guard let output else { return }
         let time = output.itemTime(forHostTime: CACurrentMediaTime())
         guard output.hasNewPixelBuffer(forItemTime: time),
-              let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return }
+              let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else {
+            noteNoFrame(item: item, player: player, time: time)
+            return
+        }
         upload(buffer)
+    }
+
+    /// Logs once, about two seconds in, why no frame has reached the sphere.
+    private func noteNoFrame(item: AVPlayerItem, player: AVPlayer, time: CMTime) {
+        guard framesShown == 0, !reportedNoFrame else { return }
+        ticksWithoutFrame += 1
+        guard ticksWithoutFrame >= 180 else { return }
+        reportedNoFrame = true
+        RAVEMediaLog.vr.error("""
+            VR sphere: no frame from the player after \(self.ticksWithoutFrame, privacy: .public) ticks: \
+            item status \(item.status.rawValue, privacy: .public), rate \(player.rate, privacy: .public), \
+            item time \(time.seconds, privacy: .public), outputs \(item.outputs.count, privacy: .public), \
+            presentation \(Int(item.presentationSize.width), privacy: .public)×\(Int(item.presentationSize.height), privacy: .public)
+            """)
+    }
+
+    private func noteUploadFailure(_ reason: String, buffer: CVPixelBuffer) {
+        guard !reportedUploadFailure else { return }
+        reportedUploadFailure = true
+        let format = CVPixelBufferGetPixelFormatType(buffer)
+        let code = String(format: "%c%c%c%c", (format >> 24) & 0xFF, (format >> 16) & 0xFF, (format >> 8) & 0xFF, format & 0xFF)
+        RAVEMediaLog.vr.error("""
+            VR sphere: frame not copied (\(reason, privacy: .public)): \(CVPixelBufferGetWidth(buffer), privacy: .public)×\
+            \(CVPixelBufferGetHeight(buffer), privacy: .public) '\(code, privacy: .public)', \
+            IOSurface \(CVPixelBufferGetIOSurface(buffer) != nil, privacy: .public)
+            """)
     }
 
     private func upload(_ buffer: CVPixelBuffer) {
@@ -206,9 +252,10 @@ public final class RAVEVRSphere {
             descriptor.arrayLength = 1
             descriptor.mipmapLevelCount = 1
             descriptor.pixelFormat = .bgra8Unorm_srgb
-            descriptor.textureUsage = [.shaderRead]
+            descriptor.textureUsage = [.shaderRead, .renderTarget]
             do {
                 let texture = try LowLevelTexture(descriptor: descriptor)
+                clearToBlack(texture)
                 let resource = try TextureResource(from: texture)
                 self.texture = texture
                 frameSize = CGSize(width: width, height: height)
@@ -218,11 +265,18 @@ public final class RAVEVRSphere {
                 return
             }
         }
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else {
+            noteUploadFailure("not BGRA", buffer: buffer)
+            return
+        }
         var cvTexture: CVMetalTexture?
-        CVMetalTextureCacheCreateTextureFromImage(nil, textureCache, buffer, nil, .bgra8Unorm_srgb,
-                                                  width, height, 0, &cvTexture)
+        let status = CVMetalTextureCacheCreateTextureFromImage(nil, textureCache, buffer, nil, .bgra8Unorm_srgb,
+                                                               width, height, 0, &cvTexture)
         guard let texture, let cvTexture, let source = CVMetalTextureGetTexture(cvTexture),
-              let commands = queue.makeCommandBuffer() else { return }
+              let commands = queue.makeCommandBuffer() else {
+            noteUploadFailure("Metal texture \(status)", buffer: buffer)
+            return
+        }
         let destination = texture.replace(using: commands)
         guard let blit = commands.makeBlitCommandEncoder() else { return }
         blit.copy(from: source, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
@@ -236,6 +290,20 @@ public final class RAVEVRSphere {
         if framesShown == 1 {
             RAVEMediaLog.vr.info("VR sphere: first frame \(width, privacy: .public)×\(height, privacy: .public)")
         }
+    }
+
+    /// A new texture holds whatever the GPU memory held (coloured stripes)
+    /// until the first frame lands: it starts black instead.
+    private func clearToBlack(_ texture: LowLevelTexture) {
+        guard let queue, let commands = queue.makeCommandBuffer() else { return }
+        let destination = texture.replace(using: commands)
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = destination
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        pass.colorAttachments[0].storeAction = .store
+        commands.makeRenderCommandEncoder(descriptor: pass)?.endEncoding()
+        commands.commit()
     }
 
     // MARK: Fisheye ellipse
