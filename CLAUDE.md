@@ -117,6 +117,7 @@ is easy to skip.
 | `RAVEBrowser` | The browser tab core lifted from Raven: `RAVEBrowserTab` (owns its `WKWebView`, the WebKit quirk handling, hibernation), the `RAVEPageFeature` seam, `RAVETabHibernation`, `RAVEBrowserProfile`, `RAVEAddressInput`, and the opt-in call layer (`RAVECallFeatures`: identity, keyboard guard, WebRTC recovery, `RAVECameraProxy`). Plus a tool surface over a web view for a language model: navigate, read (bundled Readability), numbered elements, marked snapshots, click/type/keys/hover/drag/select/check/upload/scroll/find/wait, dismiss overlays, tiered JavaScript (`RAVEScriptPolicy`), real input on the Mac (`RAVENativeInput`, `RAVEBackgroundWindow`); `RAVEWebViewHost` (show and pause an app-owned web view); `RAVEPageAgent` (the model-driven loop); `RAVEBrowserLab` is its Mac bench |
 | `RAVELLM` | A language model as the apps use one: `RAVEChatModel` (messages in, text out, JSON schema, streaming) and `RAVEOllama` behind it (`Host: localhost` for `tailscale serve`). Foundation only. PCC or the on-device model become further implementations; `RAVEBrowser`'s `RAVEChatPageModel` runs the page agent on any of them |
 | `RAVEHome` | Home Assistant and HomeKit behind one `HomeBackend` protocol (extracted from Spatial Home, 2026-11-10; Hypnos's sleep timer is the second consumer). `HAConnection` (the HA WebSocket protocol on RAVENet's `RAVEWebSocketTransport`), `HomeKitConnection` (`HMHomeManager` lazily created in `activate()`, each `HMService` mapped to an `HAEntity`; **native macOS has no HomeKit module, so there it is a stub that reports "unavailable"** via `#if canImport(HomeKit)`), `HAEntity` (the universal accessory snapshot), `EntityIcon` / `DomainDisplayName` / `WeatherCondition`, `HAConfig`. On top: `HomeDesiredState` (what to put an accessory in, and `options(for:)` so a picker never offers "Lock" for a lamp), `HomeBackend.apply(_:toEntity:)` (awaitable, throws, unlike the fire-and-forget commands), `HomeActionTarget` (a saved action with the name, room and icon it had when picked, so it renders offline) and `HomeActionRunner` (runs a list, waits for readiness, retries once, returns outcomes). No UI and no persistence: the app stores the HA token in its Keychain. Logs through `DebugLog` only (URLs, ids and names `.private`, tokens `.sensitive`). HomeKit needs the `com.apple.developer.homekit` entitlement and a profile that carries it, which the wildcard sideload profile does not |
+| `RAVEHealthWorkout` | A play session saved to Health as a workout (`fitnessGaming`, active energy), like Oculus Move. `RAVEWorkoutRecorder` (an actor: `start`, `addEnergy(start:end:kilocalories:)` with plain intervals, `finish(at:metadata:)` → the workout's UUID, `discard`, `resume(from:)`) over `HKWorkoutBuilder`, since visionOS has no `HKWorkoutSession`/`HKLiveWorkoutBuilder`; `RAVEWorkoutSessionState` (Codable ledger an app persists to finish after a relaunch); `RAVEWorkoutHealth` (authorization, write access, the latest body mass, and a read-back of other sources' heart rate and energy over a session for calibration). The motion→kcal estimator is RAVEEngine's and is never imported: the app joins them. Builds everywhere; on tvOS (no HealthKit) and native macOS (no Health store) it reports `.unavailable`. First consumer Longwave (PCVR), then spatial-ai-character |
 | `RAVEConsent` | Asking before personal data leaves an app's hands: `RAVEConsentCenter` (rules: grants keyed by kind and destination, "for 15 Minutes", supersede, history, a `status` with ids and decisions only), `RAVEConsentRequest` (kind, destination, title, detail, a `RAVEConsentPreview` of the exact payload: image or text), `RAVEConsentKind` (open: each app names its own). `RAVEConsentWindow` + `.raveConsentPrompts()` show it in a utility-panel window on visionOS/macOS (an immersive space has nothing a system alert could attach to) and a sheet on iOS/tvOS. Grants are in memory only. First consumer is spatial-ai-character (screenshots; Health next). In SDK, not DebugTrace: it ships in App Store builds, and DebugTrace cannot import RAVESDK, which depends on it. Logs through the small `DebugLog` product only (no trace builder, registry or server linked) |
 | `RAVELauncher` | A launcher screen: `RAVELauncherView` lays out `RAVELauncherSection`s of `RAVELauncherItem` tiles whose `RAVELauncherAction`s the app defines (open by URL through `.open(_:name:)`, a menu of choices, anything async that returns a status line). Plus the shortcuts other apps ask to pin: `RAVELauncherShortcutRequest` (parse and build `<scheme>://launcher-shortcut?…`, bounded, an icon required), `RAVELauncherShortcutStore` (UserDefaults JSON + icon files, observable), `RAVELauncherShortcutRequestView` (the approve sheet) and `RAVELaunchLinkEditor`. Lifted from Apparition's visionOS Home tab; the super-app host is meant to be its second consumer. Builds on every declared platform |
 | `RAVESearch` | Typo-tolerant, weighted search over a few text fields per item, in memory: `RAVEFuzzyIndex` (exact, prefix, one typo, substring, two typos; every query word must match; per-field weights; an inverted index, so tens of thousands of items search in milliseconds), `RAVEFuzzyOptions`, and `RAVEFuzzyText` (folding, HTML to text, highlighted excerpts). Lifted from Worldcast's episode search and Hypnos's music search. Foundation only, builds on Linux (excerpts lose their bold there). First consumer is Hypnos (music); Worldcast's own copy is pinned to its backend's JS and can adopt this one without a ranking change (`WorldcastParityTests` runs its fixtures through this index) once it can link RAVE |
@@ -1325,6 +1326,39 @@ loads artwork, owns a clock or talks to a session.
 - Consumers: Hypnos (`MusicMiniPlayerView`, `MusicMiniPlayerWindowView`). Longwave's `AudioPlayerPanel` still has
   its own copy (it also carries a tech-info overlay on the cover and a volume row, both expressible through the
   `artwork` and `actions` slots) and is the next to adopt it; build `LongwaveMac` and `LongwaveiOS` when it does.
+
+### RAVEHealthWorkout — the session earns its place in Health before anything is written
+
+Plan: `~/Projects/spatial-ai-character/docs/vr-fitness-plan.md`. Things that look arbitrary and aren't:
+
+- **`HKWorkoutBuilder.addSamples` saves to Health at once, and `discardWorkout` leaves those samples
+  there** (SDK header). So nothing is written until the session would be kept (`minimumDuration`, 2 min, and
+  `minimumKilocalories`, 1 kcal, both from the start), then full samples go to the builder every
+  `flushInterval` (5 min), and `discard` deletes what was written. A game opened and closed leaves no trace.
+- **Intervals merge into samples of up to a minute** (`binDuration`, a new one after a 10 s gap): the estimator
+  reports every frame or second, Health keeps every sample as a row. Totals stay exact. Intervals may not run
+  backwards (an overlap is trimmed, its energy scaled with it), and faster than 30 kcal/min is an estimator fault,
+  refused rather than capped.
+- **Recovery is the app's persistence, not HealthKit's.** A builder dies with its process. `onStateChange` hands
+  out `RAVEWorkoutSessionState` (Codable; its field names are a stored format); `resume(from:)` starts a fresh
+  builder at the session's start and attaches the samples already saved, by UUID. The workout carries
+  `HKMetadataKeySyncIdentifier` `rave.workout.<session id>`, and `finish` first looks for one already saved under
+  it, so a crash between saving and clearing the persisted state doesn't save a second workout. One window is
+  left: a crash between `addSamples` succeeding and the state recording their ids leaves those samples in Health
+  outside the workout.
+- **No RAVEConsent.** That is for personal data leaving the app for a model or a server. Writing the app's own
+  estimate to Health and reading the weight for an on-device estimate stay between the app and Health, whose
+  own per-type sheet is the consent. Sending a session, the weight or the read-back to a model asks through
+  RAVEConsent then, in the app (spatial-ai-character's `bodyData` kind).
+- **Denied, undetermined or unavailable Health is a logged no-op**, a `RAVEWorkoutFinishResult`, never a throw.
+  `.notDetermined` keeps the session so the app can ask and finish again; `.failed` (HealthKit errored) keeps it
+  for a retry.
+- **The integration test can't run here.** HealthKit is available in the visionOS 27 simulator, but a package
+  test runs in `xctest`, which has no `com.apple.developer.healthkit` entitlement: `requestAuthorization` fails
+  with HealthKit error 4 (checked 2026-11-21). Saving and reading back a workout needs a host app with the
+  entitlement, and a person to answer Health's sheet once. The recorder's logic is tested against a stand-in
+  backend (`RAVEWorkoutRecorderTests`).
+- An app needs the HealthKit capability and `NSHealthShareUsageDescription` / `NSHealthUpdateUsageDescription`.
 
 ## Viewer HUDs (visionOS)
 

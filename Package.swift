@@ -56,6 +56,7 @@ let package = Package(
         .library(name: "RAVELauncher", targets: ["RAVELauncher"]),
         .library(name: "RAVESearch", targets: ["RAVESearch"]),
         .library(name: "RAVEHome", targets: ["RAVEHome"]),
+        .library(name: "RAVEHealthWorkout", targets: ["RAVEHealthWorkout"]),
     ],
     // The two sibling packages, neither depending on a RAVE package, so
     // neither adds a cycle or a RAVESDK <-> RAVEEngine edge (see
@@ -241,6 +242,13 @@ let package = Package(
         // Spatial Home; the Hypnos sleep timer is the second consumer.
         .target(name: "RAVEHome", dependencies: ["RAVENet", .product(name: "DebugLog", package: "DebugTrace")]),
         .testTarget(name: "RAVEHomeTests", dependencies: ["RAVEHome"]),
+        // A play session saved to Health as a workout (`fitnessGaming`, active
+        // energy), like Oculus Move: `HKWorkoutBuilder`, since visionOS has no
+        // `HKWorkoutSession`. Takes plain energy intervals; the motion estimator
+        // that makes them is RAVEEngine's and this never imports it. Builds
+        // everywhere: on tvOS (no HealthKit) it reports Health unavailable.
+        .target(name: "RAVEHealthWorkout", dependencies: [.product(name: "DebugLog", package: "DebugTrace")]),
+        .testTarget(name: "RAVEHealthWorkoutTests", dependencies: ["RAVEHealthWorkout"]),
         .target(name: "RAVEConsent", dependencies: [.product(name: "DebugLog", package: "DebugTrace")]),
         .testTarget(name: "RAVEConsentTests", dependencies: ["RAVEConsent"]),
         // The "Hi, I'm Ixion" support card: a one-time welcome sheet and an inline card for
