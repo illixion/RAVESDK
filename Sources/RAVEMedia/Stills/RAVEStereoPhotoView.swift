@@ -236,7 +236,13 @@ public struct RAVEStereoPhotoView: View {
                 guard let source = context.createCGImage(input, from: input.extent, format: .RGBAh, colorSpace: cs) else {
                     throw StillStereoRenderer.Failure.allocation
                 }
-                let result = try engine.render(image: source, depth: depth, strength: strength, separatesBoundaries: separatesBoundaries, mirror: mirror)
+                // Silhouette layers: a near outline against a far background is drawn from a near
+                // and a far layer instead of the mesh folding it in one eye and stretching it in
+                // the other, which on a still showed as a jagged, smeared edge. About 0.2 s on a
+                // Mac for a 3400 px picture (Vergence's `StillStereoRenderer`).
+                let result = try engine.render(image: source, depth: depth, strength: strength,
+                                               separatesBoundaries: separatesBoundaries,
+                                               layersSilhouettes: !separatesBoundaries, mirror: mirror)
                 try Task.checkCancellation()
                 // Half-float, extended linear P3: values above 1 (an HDR still's
                 // highlights) reach the texture as they are.
