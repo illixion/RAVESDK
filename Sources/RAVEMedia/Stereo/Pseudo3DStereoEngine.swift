@@ -912,7 +912,8 @@ public final class Pseudo3DStereoEngine {
             mirror: isFlipped,
             depthScale: 1 - chromeBlend,
             viewerOffset: viewerOffset ?? 0,
-            viewerReach: viewerOffset == nil ? 0 : Self.viewerOffsetReach
+            viewerReach: viewerOffset == nil ? 0 : Self.viewerOffsetReach,
+            packedDepthShift: Float(settings.packedDepthShift)
         )
     }
 

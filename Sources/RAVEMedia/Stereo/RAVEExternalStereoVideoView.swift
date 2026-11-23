@@ -98,6 +98,10 @@ public struct RAVEExternalStereoVideoView: View {
         .onChange(of: settings) { _, value in
             engine.configure(adjustments: .neutral, settings: value, isFlipped: false)
         }
+        // Swap Eyes on a disc's 3D: the next frame is cropped the new way.
+        .onChange(of: packedStereo) { _, value in
+            if let value { engine.setPackedStereo(value) }
+        }
         .onChange(of: chromeOpen) { _, value in engine.setChromeOpen(value, takesInput: chromeTakesInput) }
         .onChange(of: chromeTakesInput) { _, value in engine.setChromeOpen(chromeOpen, takesInput: value) }
         .onChange(of: speed) { _, value in engine.setRate(Float(value)) }
