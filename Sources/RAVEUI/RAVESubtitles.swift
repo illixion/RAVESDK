@@ -42,16 +42,22 @@ public struct RAVESubtitleCues<Content: View>: View {
 ///
 /// `pictureAspect` (width / height) places the text inside an aspect-fitted
 /// picture rather than in a letterbox bar; leave it nil when the view is the
-/// picture's own size. Never takes hits.
+/// picture's own size. `bottomInset` keeps the lower cues (and bitmaps in the
+/// picture's lower half) clear of controls over the picture's bottom; a cue
+/// placed at the top stays where it is (lifting the whole overlay pushed
+/// those past the top edge). Never takes hits.
 public struct RAVESubtitleOverlay: View {
     private let track: RAVESubtitleTrack?
     private let pictureAspect: CGFloat?
+    private let bottomInset: CGFloat
     private let time: @MainActor () -> Double
     @Environment(\.raveSubtitleStyle) private var style
 
-    public init(track: RAVESubtitleTrack?, pictureAspect: CGFloat? = nil, time: @escaping @MainActor () -> Double) {
+    public init(track: RAVESubtitleTrack?, pictureAspect: CGFloat? = nil, bottomInset: CGFloat = 0,
+                time: @escaping @MainActor () -> Double) {
         self.track = track
         self.pictureAspect = pictureAspect
+        self.bottomInset = max(0, bottomInset)
         self.time = time
     }
 
@@ -66,13 +72,16 @@ public struct RAVESubtitleOverlay: View {
                         block(text.filter { $0.placement == .top }, fontSize: fontSize)
                         Spacer(minLength: 0)
                         block(text.filter { $0.placement == .bottom }, fontSize: fontSize)
+                            .padding(.bottom, bottomInset)
                     }
                     .padding(.vertical, picture.height * 0.05 * style.marginScale)
                     .frame(width: picture.width, height: picture.height)
                     ForEach(showing.compactMap(\.image), id: \.id) { image in
+                        // Lifted only in the lower half, and never past the top.
+                        let lift = image.frame.midY > 0.5 ? min(bottomInset, image.frame.minY * picture.height) : 0
                         RAVESubtitleBitmap(image: image)
                             .frame(width: image.frame.width * picture.width, height: image.frame.height * picture.height)
-                            .offset(x: image.frame.minX * picture.width, y: image.frame.minY * picture.height)
+                            .offset(x: image.frame.minX * picture.width, y: image.frame.minY * picture.height - lift)
                     }
                 }
                 .frame(width: picture.width, height: picture.height, alignment: .topLeading)
