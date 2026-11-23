@@ -17,6 +17,16 @@
  they cannot drift apart.
 
  Items without Atmos objects (the plugin answers 422) play picture only.
+
+ Following (`loadFollowing`): another player shows the picture and owns the
+ transport (the app's video window, an `AVPlayer`), and the object audio
+ follows its clock instead of leading. The picture half is a clock only
+ (`FilmVideoPlayer.loadClock`), set to the outside player's timebase on
+ every change (`follow(filmTime:atHostTime:rate:)`), and the audio is
+ anchored so that what it renders at H is heard when the outside picture
+ shows that film time. A missing segment doesn't stop the clock itself: it
+ asks the outside player to hold (`onFollowHold`) and to go on once the
+ sound is in. `FilmAVPlayerFollower` is that outside half for an `AVPlayer`.
  */
 
 import DebugLog
@@ -73,6 +83,19 @@ public final class FilmPlayer {
         let held = captionsHeld || depthHeld || mediaHeld
         guard analysisBuffering != held else { return }
         analysisBuffering = held
+        if isFollowing {
+            // The outside player owns the transport: it holds, and its
+            // restart re-anchors the sound (`follow`).
+            if held {
+                startTask?.cancel()
+                audio?.pause()
+                streamer?.focus(on: currentFrame)
+                video.pause()
+            }
+            logger.info("Following: \(held ? "hold" : "release", privacy: .public) at \(self.currentTime, format: .fixed(precision: 2))s")
+            onFollowHold?(held)
+            return
+        }
         if held {
             startTask?.cancel()
             audio?.pause()
@@ -199,6 +222,80 @@ public final class FilmPlayer {
 
     /// Whether the loaded film has sound playing through the stage.
     public var hasAudioScene: Bool { scene != nil }
+
+    // MARK: Following another player
+
+    /// The sound follows another player's clock (`loadFollowing`).
+    public private(set) var isFollowing = false
+    /// Following: the sound needs the outside player to stop (true) until
+    /// it can go on (false).
+    @ObservationIgnored public var onFollowHold: ((Bool) -> Void)?
+
+    /// Loads `source`'s sound to follow a picture another player shows,
+    /// `durationSeconds` long, parked at `seconds`. Afterwards `hasAudioScene`
+    /// says whether there is any.
+    public func loadFollowing(audio source: any FilmAudioSource, durationSeconds: Double, startAt seconds: Double) async {
+        await load(audio: source, startAt: seconds) { @MainActor [video] in
+            video.loadClock(durationSeconds: durationSeconds, startAt: seconds)
+        }
+        isFollowing = true
+    }
+
+    /// Following: the outside picture shows film time `filmTime` at host time
+    /// `hostTime` and runs at `rate`. The sound is anchored to it, or the
+    /// outside player is asked to hold until the sound there is in.
+    public func follow(filmTime: Double, atHostTime hostTime: CMTime, rate: Double) {
+        guard isFollowing else { return }
+        isPlaying = true
+        let clamped = min(max(rate, 0.25), 4)
+        if clamped != speed {
+            speed = clamped
+            video.rate = clamped
+        }
+        startTask?.cancel()
+        audio?.pause()
+        video.start(filmTime: filmTime, atHostTime: hostTime)
+        guard let audio, let streamer, let scene else { return }
+        // The sound rendered at H is heard at H + latency; it must be the
+        // film time the outside picture shows then (less the offset).
+        outputLatency = AudioOutputLatency.current()
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        let render = now + CMTime(seconds: 0.12, preferredTimescale: 1_000_000_000)
+        let heard = render + CMTime(seconds: outputLatency + avOffsetMs / 1000, preferredTimescale: 1_000_000_000)
+        let heardFilmTime = filmTime + (heard - hostTime).seconds * clamped
+        let frame = frame(for: heardFilmTime, in: scene)
+        streamer.focus(on: frame)
+        audio.playhead.store(frame, ordering: .relaxed)
+        let segment = frame / audio.segmentFrames
+        guard audio.isResident(segment), !analysisBuffering else {
+            // The readiness check holds the outside player and releases it
+            // once the segment is in; its restart comes back here.
+            video.pause()
+            mediaHeld = true
+            applyReadinessHold()
+            return
+        }
+        let audioLead = max(0, scene.startSeconds - heardFilmTime) / clamped
+        audio.start(at: frame, anchorHostTime: Self.machTicks(render + CMTime(seconds: audioLead, preferredTimescale: 1_000_000_000)),
+                    speed: clamped)
+        rateSample = nil
+        logger.info("Following from \(heardFilmTime, format: .fixed(precision: 3))s (frame \(frame)) at \(clamped, format: .fixed(precision: 2))x")
+    }
+
+    /// Following: the outside player stopped at `filmTime` (paused, or
+    /// seeking while paused).
+    public func followPaused(at filmTime: Double) {
+        guard isFollowing else { return }
+        isPlaying = false
+        startTask?.cancel()
+        audio?.pause()
+        video.seek(to: filmTime, resume: false)
+        if let scene, let audio, let streamer {
+            let frame = frame(for: filmTime, in: scene)
+            streamer.focus(on: frame)
+            audio.playhead.store(frame, ordering: .relaxed)
+        }
+    }
 
     private func load(audio source: (any FilmAudioSource)?, startAt seconds: Double,
                       picture: @escaping @MainActor () async -> Void) async {
@@ -338,6 +435,8 @@ public final class FilmPlayer {
     }
 
     public func stop() {
+        isFollowing = false
+        onFollowHold = nil
         startTask?.cancel()
         streamTask?.cancel()
         streamTask = nil
@@ -368,6 +467,13 @@ public final class FilmPlayer {
 
     /// Re-anchors both halves at the current position, e.g. after an offset change.
     private func resume() {
+        if isFollowing {
+            // Re-anchored against the clock as it runs now.
+            if isPlaying, video.currentTime.isFinite {
+                follow(filmTime: video.currentTime, atHostTime: CMClockGetTime(CMClockGetHostTimeClock()), rate: speed)
+            }
+            return
+        }
         schedule(at: currentTime, seekVideo: false)
     }
 

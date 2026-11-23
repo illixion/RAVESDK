@@ -31,6 +31,10 @@
  timebase, so the transport and the audio clock are unchanged. They arrive
  uncompressed, so only `pictureAheadSeconds` of them are queued.
 
+ With no picture at all (`loadClock`), the player is only the film's clock:
+ another player shows the picture and `FilmPlayer` follows it (see
+ `FilmAVPlayerFollower`). Nothing is fed; it is always primed and buffered.
+
  visionOS draws the picture through RealityKit instead of the layer: a
  `VideoPlayerComponent` on `videoEntity`, fed by a renderer of its own. HDR
  and Dolby Vision through a display layer came out visibly darker and
@@ -79,7 +83,11 @@ public final class FilmVideoPlayer {
     /// Decoded pictures in place of the plugin's segments; see `load(_:startAt:)`.
     public private(set) var pictureSource: FilmPictureSource?
     /// A picture is loaded, from either kind of source.
-    public var isLoaded: Bool { index != nil || pictureSource != nil }
+    public var isLoaded: Bool { index != nil || pictureSource != nil || clockDuration != nil }
+    /// A clock without pictures (`loadClock`): the film's length.
+    public private(set) var clockDuration: Double?
+    /// Only a clock: another player shows the picture.
+    public var isClockOnly: Bool { clockDuration != nil }
     public private(set) var track: FragmentedMP4Track?
     /// The picture tier fed: nil for the film's own picture, else one of
     /// `offeredPictureHeights`.
@@ -226,7 +234,7 @@ public final class FilmVideoPlayer {
     /// The clock is running, whoever started it (the Atmos audio starts it
     /// without `play`, so `isPlaying` doesn't say).
     private var isClockRunning: Bool { CMTimebaseGetRate(timebase) != 0 }
-    public var duration: Double { index?.durationSeconds ?? pictureSource?.durationSeconds ?? 0 }
+    public var duration: Double { index?.durationSeconds ?? pictureSource?.durationSeconds ?? clockDuration ?? 0 }
 
     // MARK: Transport
 
@@ -242,6 +250,7 @@ public final class FilmVideoPlayer {
         stop()
         let generation = loadGeneration
         self.client = client
+        clockDuration = nil
         pictureSource = nil
         index = nil
         track = nil
@@ -380,6 +389,7 @@ public final class FilmVideoPlayer {
     public func load(_ source: FilmPictureSource, startAt seconds: Double = 0) {
         stop()
         client = nil
+        clockDuration = nil
         index = nil
         track = nil
         pictureHeight = nil
@@ -390,6 +400,30 @@ public final class FilmVideoPlayer {
         logger.info("Loaded decoded pictures: \(source.summary, privacy: .public)")
         status = "Ready"
         seek(to: seconds, resume: false)
+    }
+
+    /// Loads no picture: the film's clock alone, parked at `seconds`, for a
+    /// film whose picture another player shows.
+    public func loadClock(durationSeconds: Double, startAt seconds: Double = 0) {
+        stop()
+        client = nil
+        index = nil
+        track = nil
+        pictureHeight = nil
+        format = nil
+        pictureSource = nil
+        frameRate = nil
+        formatSummary = ""
+        clockDuration = max(durationSeconds, 1)
+        status = "Ready"
+        seek(to: seconds, resume: false)
+    }
+
+    /// The clock-only film's length, once the player showing it knows it.
+    public func setClockDuration(_ seconds: Double) {
+        guard clockDuration != nil, seconds > 0 else { return }
+        clockDuration = seconds
+        bufferedUntil = seconds
     }
 
     public func play() {
@@ -461,6 +495,17 @@ public final class FilmVideoPlayer {
         isPrimed = false
         pendingSeek = (target, resume)
         let requested = Date()
+        if let clockDuration {
+            // Nothing to feed: primed at once, buffered to the end.
+            bufferedUntil = clockDuration
+            isPrimed = true
+            pendingSeek = nil
+            status = resume ? "Playing" : "Ready"
+            if resume {
+                start(filmTime: target, atHostTime: CMClockGetTime(CMClockGetHostTimeClock()) + CMTime(seconds: startDelay, preferredTimescale: 1_000_000_000))
+            }
+            return
+        }
         if let pictureSource {
             let stereo = onSampleBuffer != nil
             feedTask = Task { [weak self] in
