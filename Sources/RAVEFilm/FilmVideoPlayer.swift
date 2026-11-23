@@ -585,6 +585,13 @@ public final class FilmVideoPlayer {
             for try await frame in source.frames(from: target, stereo: stereo) {
                 // In wall time: faster playback needs as many seconds queued, so more film.
                 while primed, !Task.isCancelled, queuedUntil - currentTime > pictureAheadSeconds * max(1, rate) {
+                    // With the clock stopped (the transport holds for picture),
+                    // the throttled `bufferedUntil` can sit up to 0.5 s behind
+                    // what is queued, below the hold's margin, while this loop
+                    // waits for a playhead that won't move: both wait for good
+                    // (MVC disc, headset, 2026-11-23: held at 19.43 s, 19.78 s
+                    // published, 20.2 s queued). Stopped, publish it exactly.
+                    if !isClockRunning, bufferedUntil < queuedUntil { bufferedUntil = queuedUntil }
                     try? await Task.sleep(for: .milliseconds(10))
                 }
                 while !canEnqueue || (onSampleBuffer == nil && !renderer.isReadyForMoreMediaData), decoderRecovery?.checkRenderer() != true, !Task.isCancelled {
@@ -597,7 +604,7 @@ public final class FilmVideoPlayer {
                 if onSampleBuffer == nil { renderer.enqueue(frame.picture) }
                 let end = CMSampleBufferGetPresentationTimeStamp(frame.picture) + CMSampleBufferGetDuration(frame.picture)
                 queuedUntil = max(queuedUntil, end.seconds)
-                if queuedUntil - bufferedUntil >= 0.5 { bufferedUntil = queuedUntil }
+                if queuedUntil - bufferedUntil >= 0.5 || !isClockRunning { bufferedUntil = queuedUntil }
                 if !primed {
                     primed = true
                     startTask = Task { [weak self] in
