@@ -475,6 +475,12 @@ public final class AtmosObjectAudio: @unchecked Sendable {
 // Synchronization.Atomic; the package floor stays at macOS 14.
 @available(macOS 15.0, iOS 18.0, tvOS 26.0, *)
 public final class AtmosSegmentStreamer: Sendable {
+    private enum SegmentLoad: Sendable {
+        case loaded(Int, FilmAudioSegment, Int)
+        case failed(Int, String)
+        case cancelled
+    }
+
     public let audio: AtmosObjectAudio
     let client: any FilmAudioSource
     let scene: AtmosScene
@@ -484,6 +490,11 @@ public final class AtmosSegmentStreamer: Sendable {
     /// kept too: as many as the slots allow with one spare for the refill.
     let lookahead: Int
     let keepsBehind: Bool
+    /// Concurrent reads keep a slow source ahead of playback without making
+    /// decoded PCM an unbounded queue. Large multichannel segments reduce
+    /// this to one so transient decoder buffers stay within the same budget
+    /// as the resident slots.
+    let concurrentLoads: Int
     public let fetched = Atomic<Int>(0)
     public let failures = Atomic<Int>(0)
     /// Channels left silent because a segment's decode ran past its
@@ -513,6 +524,8 @@ public final class AtmosSegmentStreamer: Sendable {
         let slots = audio.slots.count
         keepsBehind = slots >= 5
         lookahead = max(1, slots - (keepsBehind ? 3 : 2))
+        let decodedSegmentBytes = scene.segmentFrames * scene.elements.count * MemoryLayout<Float>.size
+        concurrentLoads = max(1, min(2, (64 << 20) / max(decodedSegmentBytes, 1)))
     }
 
     public func track(segment: Int, element: Int) -> AtmosElementTrack? {
@@ -538,17 +551,46 @@ public final class AtmosSegmentStreamer: Sendable {
             let wanted = Array(max(0, current - (keepsBehind ? 1 : 0)) ... min(segmentCount - 1, current + lookahead))
             // Nearest first: the playhead's segment, then ahead, then the one behind.
             let order = wanted.sorted { abs($0 - current) + ($0 < current ? 10 : 0) < abs($1 - current) + ($1 < current ? 10 : 0) }
-            if let next = order.first(where: { !audio.isResident($0) }) {
-                do {
-                    try await load(next, keeping: Set(wanted),
-                                   deadline: playing ? deadline(for: next, playhead: frame) : nil)
-                    fetched.add(1, ordering: .relaxed)
-                } catch {
-                    if Task.isCancelled { return }
-                    failures.add(1, ordering: .relaxed)
-                    logger.error("Segment \(next) failed: \(error.localizedDescription, privacy: .public)")
-                    try? await Task.sleep(for: .seconds(1))
+            let missing = order.filter { !audio.isResident($0) }
+            if !missing.isEmpty {
+                let batch = Array(missing.prefix(concurrentLoads))
+                var failed = false
+                await withTaskGroup(of: SegmentLoad.self) { group in
+                    for segment in batch {
+                        let segmentDeadline = playing ? deadline(for: segment, playhead: frame) : nil
+                        group.addTask {
+                            let started = ContinuousClock.now
+                            do {
+                                let content = try await self.client.audioSegment(segment, of: self.scene, deadline: segmentDeadline)
+                                let elapsed = Self.elapsedMilliseconds(since: started)
+                                return .loaded(segment, content, elapsed)
+                            } catch {
+                                if Task.isCancelled { return .cancelled }
+                                return .failed(segment, error.localizedDescription)
+                            }
+                        }
+                    }
+                    for await result in group {
+                        switch result {
+                        case let .loaded(segment, content, elapsed):
+                            lastLoadMilliseconds.store(elapsed, ordering: .relaxed)
+                            let latestFrame = audio.playing.load(ordering: .relaxed)
+                                ? audio.playhead.load(ordering: .relaxed) : focusFrame.load(ordering: .relaxed)
+                            let latest = wantedSegments(at: latestFrame)
+                            guard latest.contains(segment) else { continue }
+                            install(content, as: segment, keeping: Set(latest))
+                            fetched.add(1, ordering: .relaxed)
+                        case let .failed(segment, message):
+                            failed = true
+                            failures.add(1, ordering: .relaxed)
+                            logger.error("Segment \(segment) failed: \(message, privacy: .public)")
+                        case .cancelled:
+                            break
+                        }
+                    }
                 }
+                if Task.isCancelled { return }
+                if failed { try? await Task.sleep(for: .seconds(1)) }
             } else if let streaming {
                 let first = current + lookahead + 1
                 let last = min(segmentCount - 1, current + lookahead + Self.prefetchDepth)
@@ -575,14 +617,17 @@ public final class AtmosSegmentStreamer: Sendable {
         return .now + .seconds(max(1, untilStart - 0.5))
     }
 
-    private func load(_ segment: Int, keeping wanted: Set<Int>, deadline: ContinuousClock.Instant?) async throws {
-        // Decode every group before claiming a slot, so the slot is only
-        // unavailable for the copy itself.
-        let started = ContinuousClock.now
-        let content = try await client.audioSegment(segment, of: scene, deadline: deadline)
-        let took = ContinuousClock.now - started
-        lastLoadMilliseconds.store(Int(took.components.seconds * 1000 + took.components.attoseconds / 1_000_000_000_000_000),
-                                   ordering: .relaxed)
+    private func wantedSegments(at frame: Int) -> [Int] {
+        let current = min(frame / audio.segmentFrames, segmentCount - 1)
+        return Array(max(0, current - (keepsBehind ? 1 : 0)) ... min(segmentCount - 1, current + lookahead))
+    }
+
+    private static func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int {
+        let elapsed = ContinuousClock.now - start
+        return Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+    }
+
+    private func install(_ content: FilmAudioSegment, as segment: Int, keeping wanted: Set<Int>) {
         if content.omittedChannels > 0 {
             omittedChannels.add(content.omittedChannels, ordering: .relaxed)
         }
