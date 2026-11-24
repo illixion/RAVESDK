@@ -346,17 +346,20 @@ public struct RAVEPlayerControls<Accessories: View>: View {
             .ravePlayerButtonStyle()
             .help("More")
             .ravePlayerPopover(isPresented: $showsMore, arrowEdge: .bottom) {
-                VStack(alignment: .leading, spacing: 4) { moreContent(fit) }
-                    .buttonStyle(.borderless)
-                    // Rows read as a menu's, not as accent-coloured links (iOS).
-                    .tint(.primary)
-                    .padding(16)
-                    // Without it the popover swallows every tap in the
-                    // window, so one on the picture couldn't close it
-                    // (device, 2026-10-07).
-                    .presentationBackgroundInteraction(.enabled)
-                    // A popover on iPhone too, not a sheet over the picture.
-                    .presentationCompactAdaptation(.popover)
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 4) { moreContent(fit) }
+                }
+                .frame(maxHeight: 560)
+                .buttonStyle(.borderless)
+                // Rows read as a menu's, not as accent-coloured links (iOS).
+                .tint(.primary)
+                .padding(16)
+                // Without it the popover swallows every tap in the
+                // window, so one on the picture couldn't close it
+                // (device, 2026-10-07).
+                .presentationBackgroundInteraction(.enabled)
+                // A popover on iPhone too, not a sheet over the picture.
+                .presentationCompactAdaptation(.popover)
             }
         #endif
     }
