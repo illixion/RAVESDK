@@ -3,6 +3,9 @@ import CoreVideo
 import Foundation
 import Metal
 import RealityKit
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// A RealityKit texture that shows decoded video frames, HDR included, on a
 /// mesh of your own: a curved screen, a backdrop, anything a
@@ -44,6 +47,12 @@ public final class RAVEFrameTexture {
     private var texture: LowLevelTexture?
     private var built: (width: Int, height: Int, format: MTLPixelFormat) = (0, 0, .invalid)
     private var warnedUnsupported = false
+    /// Set from a Metal completion handler if a command buffer aborts (for
+    /// example a race with backgrounding), so the next foreground frame
+    /// replaces the `LowLevelTexture` cleanly instead of keeping unwritten
+    /// swapchain surfaces.
+    private let errorLock = NSLock()
+    private nonisolated(unsafe) var commandBufferFailed = false
 
     /// - Parameter mipmapped: rebuild a mip chain each frame. Worth it for
     ///   fine detail drawn small or at an angle (a desktop's text shimmers
@@ -61,6 +70,13 @@ public final class RAVEFrameTexture {
     /// size, SDR to HDR or back), so the material needs the new `resource`.
     @discardableResult
     public func update(_ frame: CVPixelBuffer) -> Bool {
+        #if canImport(UIKit)
+        // visionOS and iOS abort GPU work submitted from the background
+        // (`kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted`).
+        // Calling `LowLevelTexture.replace(using:)` with an aborted buffer
+        // hands RealityKit unwritten swapchain textures; skip until foreground.
+        guard UIApplication.shared.applicationState != .background else { return false }
+        #endif
         guard let converter, let queue else { return false }
         guard let signal = RAVEFrameSignal(frame) else {
             if !warnedUnsupported {
@@ -72,8 +88,12 @@ public final class RAVEFrameTexture {
         let width = CVPixelBufferGetWidth(frame), height = CVPixelBufferGetHeight(frame)
         let hdr = range == .display && signal.isHDR
         let format = hdr ? RAVEFrameConverter.hdrFormat : RAVEFrameConverter.sdrFormat
+        errorLock.lock()
+        let hadGPUError = commandBufferFailed
+        commandBufferFailed = false
+        errorLock.unlock()
         var rebuilt = false
-        if texture == nil || built != (width, height, format) {
+        if texture == nil || hadGPUError || built != (width, height, format) {
             guard rebuild(width: width, height: height, format: format) else { return false }
             rebuilt = true
             isHDR = hdr
@@ -86,6 +106,16 @@ public final class RAVEFrameTexture {
         if mipmapped, let blit = commandBuffer.makeBlitCommandEncoder() {
             blit.generateMipmaps(for: destination)
             blit.endEncoding()
+        }
+        commandBuffer.addCompletedHandler { [weak self] buffer in
+            guard buffer.status == .error, let self else { return }
+            self.errorLock.lock()
+            let first = !self.commandBufferFailed
+            self.commandBufferFailed = true
+            self.errorLock.unlock()
+            if first {
+                RAVEMediaLog.hdr.error("Frame texture: Metal command buffer failed (\(buffer.error?.localizedDescription ?? "unknown", privacy: .public)); rebuilding texture on next frame")
+            }
         }
         commandBuffer.commit()
         return rebuilt
