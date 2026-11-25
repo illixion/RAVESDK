@@ -963,7 +963,7 @@ public extension View {
 struct PlayerControlsWidth: Layout {
     static let maxWidth: CGFloat = 820
     /// The strip holds what three rows did, so it may run wider.
-    static let stripMaxWidth: CGFloat = 1180
+    static let stripMaxWidth: CGFloat = 1500
     var maxWidth: CGFloat = Self.maxWidth
     #if os(visionOS)
     static let preferredWidth: CGFloat = 600
