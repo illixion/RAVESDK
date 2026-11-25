@@ -83,6 +83,23 @@ struct RAVESubtitleTests {
         #expect(track.cues(at: 41).isEmpty)
     }
 
+    #if canImport(CoreGraphics)
+    @Test("A bitmap track shows one caption at a time, even when an end outlived its clear")
+    func bitmapCaptionsDoNotStack() {
+        func bitmap(_ start: Double, _ end: Double, id: Int) -> RAVESubtitleCue {
+            RAVESubtitleCue(start: start, end: end, image: RAVESubtitleImage(id: id, frame: CGRect(x: 0.2, y: 0.8, width: 0.6, height: 0.1)) { nil })
+        }
+        // The first caption's real end is 345.888; a run cut off before the
+        // clear left a copy ending ten seconds on, over the second caption.
+        let track = RAVESubtitleTrack(cues: [bitmap(343.010, 353.010, id: 1), bitmap(345.971, 350.518, id: 2),
+                                             RAVESubtitleCue(start: 345, end: 347, text: AttributedString("text"))])
+        #expect(track.cues(at: 344).compactMap(\.image?.id) == [1])
+        #expect(track.cues(at: 346).compactMap(\.image?.id) == [2])
+        // Text cues still overlap with a bitmap and each other.
+        #expect(track.cues(at: 346).count == 2)
+    }
+
+    #endif
     @Test("Empty and cue-less files are errors")
     func empty() {
         #expect(throws: RAVESubtitleError.self) { try RAVESubtitleTrack(text: "WEBVTT\n\n") }

@@ -141,7 +141,18 @@ public struct RAVESubtitleTrack: Equatable, Sendable {
             if cues[index].end > time { showing.append(cues[index]) }
             index -= 1
         }
-        return showing.reversed()
+        showing.reverse()
+#if canImport(CoreGraphics)
+        // A bitmap track (a disc's PGS) shows one caption at a time: each
+        // display set replaces the screen's. Two bitmap cues can only
+        // overlap when one outlived its clear (an end made up when the clear
+        // hadn't been read), and drawn together they stack or overprint, so
+        // the latest wins. Text cues may genuinely overlap and all stay.
+        if let latest = showing.lastIndex(where: { $0.image != nil }) {
+            showing = showing.enumerated().filter { $0.element.image == nil || $0.offset == latest }.map(\.element)
+        }
+#endif
+        return showing
     }
 }
 
