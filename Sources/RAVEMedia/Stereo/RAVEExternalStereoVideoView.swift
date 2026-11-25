@@ -36,6 +36,7 @@ public struct RAVEExternalStereoVideoView: View {
     private let sharedFields: SharedFieldProvider?
     private let onProcessingBuffering: ((Bool) -> Void)?
     private let onPerformance: ((StereoPerformance) -> Void)?
+    private let onFirstFrame: (() -> Void)?
     @State private var engine = Pseudo3DStereoEngine()
 
     public init(source: any PumpFrameSource, settings: Pseudo3DSettings = .default,
@@ -49,7 +50,9 @@ public struct RAVEExternalStereoVideoView: View {
                 onUnavailable: @escaping (Pseudo3DFailure?) -> Void,
                 onToggleChrome: @escaping () -> Void = {},
                 onPerformance: ((StereoPerformance) -> Void)? = nil,
-                onProcessingBuffering: ((Bool) -> Void)? = nil) {
+                onProcessingBuffering: ((Bool) -> Void)? = nil,
+                onFirstFrame: (() -> Void)? = nil) {
+        self.onFirstFrame = onFirstFrame
         self.onProcessingBuffering = onProcessingBuffering
         self.onPerformance = onPerformance
         self.packedStereo = packedStereo
@@ -75,6 +78,8 @@ public struct RAVEExternalStereoVideoView: View {
                 engine.onPlaybackError = { [engine] in onUnavailable(engine.failure) }
                 engine.onPerformance = onPerformance
                 engine.onProcessingBufferingChanged = onProcessingBuffering
+                // The pump has processed a frame: the picture is on its way to the screen.
+                engine.onFrameSignal = { _ in onFirstFrame?() }
                 engine.setSubtitles(subtitles)
                 content.add(engine.makeVideoEntity())
                 engine.observeVideoSize(content: content)
