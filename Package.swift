@@ -29,7 +29,7 @@ let package = Package(
     // iOS and tvOS 17 and visionOS 2 so Apparition reaches older devices; every
     // other app here targets 26, and code that needs newer says so with
     // `@available` (as RAVEFilm does for macOS 15), so they see no difference.
-    platforms: [.visionOS(.v2), .macOS(.v14), .iOS(.v17), .tvOS(.v17)],
+    platforms: [.visionOS(.v2), .macOS(.v14), .iOS(.v17), .tvOS(.v17), .watchOS(.v10)],
     products: [
         .library(name: "RAVENet", targets: ["RAVENet"]),
         .library(name: "RAVEUI", targets: ["RAVEUI"]),
@@ -58,6 +58,7 @@ let package = Package(
         .library(name: "RAVESearch", targets: ["RAVESearch"]),
         .library(name: "RAVEHome", targets: ["RAVEHome"]),
         .library(name: "RAVEHealthWorkout", targets: ["RAVEHealthWorkout"]),
+        .library(name: "RAVEWatch", targets: ["RAVEWatch"]),
     ],
     // The two sibling packages, neither depending on a RAVE package, so
     // neither adds a cycle or a RAVESDK <-> RAVEEngine edge (see
@@ -250,6 +251,8 @@ let package = Package(
         // everywhere: on tvOS (no HealthKit) it reports Health unavailable.
         .target(name: "RAVEHealthWorkout", dependencies: [.product(name: "DebugLog", package: "DebugTrace")]),
         .testTarget(name: "RAVEHealthWorkoutTests", dependencies: ["RAVEHealthWorkout"]),
+        .target(name: "RAVEWatch", dependencies: [.product(name: "DebugLog", package: "DebugTrace")]),
+        .testTarget(name: "RAVEWatchTests", dependencies: ["RAVEWatch"]),
         .target(name: "RAVEConsent", dependencies: [.product(name: "DebugLog", package: "DebugTrace")]),
         .testTarget(name: "RAVEConsentTests", dependencies: ["RAVEConsent"]),
         // The "Hi, I'm Ixion" support card: a one-time welcome sheet and an inline card for
