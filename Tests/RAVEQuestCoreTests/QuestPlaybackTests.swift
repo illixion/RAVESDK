@@ -18,6 +18,37 @@ struct QuestPlaybackTests {
 
     init() { StubJellyfin.install() }
 
+    @Test(arguments: [nil, "Chapter 2"] as [String?])
+    func ordinaryChapterEndsIntro(nextName: String?) {
+        let segments = LibrarySegmentSkipPolicy.chapterSegments(
+            [("Credits", 36_000_000_000), ("Intro", 0), (nextName, 900_000_000)],
+            runtimeTicks: 37_000_000_000
+        )
+
+        #expect(segments == [
+            LibraryMediaSegment(kind: .intro, startSeconds: 0, endSeconds: 90),
+            LibraryMediaSegment(kind: .outro, startSeconds: 3600, endSeconds: 3700)
+        ])
+    }
+
+    @Test func stashAlbumAndPicturePagesUseSharedWireModels() async throws {
+        let albums = #"{"data":{"findGalleries":{"count":1,"galleries":[{"id":"7","folder":{"path":"/photos/Trip"},"image_count":1}]}}}"#
+        StubJellyfin.reset(item: nil, spatial: .status(404), graphql: .json(albums))
+        let albumPage = try await Self.call(["operation": "stashAlbums", "server": Self.server])
+        let albumEntries = try #require(albumPage["items"] as? [[String: String]])
+        #expect(albumPage["count"] as? Int == 1)
+        #expect(albumEntries.first?["title"] == "Trip")
+        #expect(StubJellyfin.requestedPaths == ["/graphql"])
+
+        let pictures = #"{"data":{"findImages":{"count":1,"images":[{"id":"41","paths":{"image":"/image/41"}}]}}}"#
+        StubJellyfin.reset(item: nil, spatial: .status(404), graphql: .json(pictures))
+        let photoPage = try await Self.call(["operation": "stashPictures", "server": Self.server, "parentID": "7"])
+        let photoEntries = try #require(photoPage["items"] as? [[String: String]])
+        #expect(photoEntries.first?["image"] == "/image/41")
+        #expect(photoEntries.first?["thumbnail"] == "/image/41")
+        #expect(StubJellyfin.requestedPaths == ["/graphql"])
+    }
+
     // MARK: - Spatial video through the plugin
 
     @Test(arguments: [mp4Containers, "MOV"])
@@ -272,6 +303,7 @@ final class StubJellyfin: URLProtocol, @unchecked Sendable {
     private struct State {
         var item: String?
         var spatial: Reply = .status(404)
+        var graphql: Reply = .status(404)
         var paths: [String] = []
     }
     private static let lock = NSLock()
@@ -286,8 +318,8 @@ final class StubJellyfin: URLProtocol, @unchecked Sendable {
         }
     }
 
-    static func reset(item: String?, spatial: Reply) {
-        lock.withLock { state = State(item: item, spatial: spatial) }
+    static func reset(item: String?, spatial: Reply, graphql: Reply = .status(404)) {
+        lock.withLock { state = State(item: item, spatial: spatial, graphql: graphql) }
     }
 
     static var requestedPaths: [String] { lock.withLock { state.paths } }
@@ -300,6 +332,7 @@ final class StubJellyfin: URLProtocol, @unchecked Sendable {
         let path = url.path
         let reply: Reply = Self.lock.withLock {
             Self.state.paths.append(path)
+            if path == "/graphql", request.httpMethod == "POST" { return Self.state.graphql }
             let parts = path.split(separator: "/").map(String.init)
             if parts.count == 4, parts[0] == "Users", parts[2] == "Items" {
                 return Self.state.item.map(Reply.json) ?? .status(404)

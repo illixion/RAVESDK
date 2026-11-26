@@ -41,6 +41,8 @@ private struct Command: Decodable, Sendable {
     var played: Bool?
     var segments: [LibraryMediaSegment]?
     var currentTime: Double?
+    var stashKey: String?
+    var page: Int?
     var duration: Double?
     var controlsVisible: Bool?
 }
@@ -110,6 +112,7 @@ private struct SpatialStream: Decodable {
     let height: Int?
     let bitsPerSecond: Int?
 }
+private struct StashResponse<Value: Decodable>: Decodable { let data: Value }
 private enum CoreFailure: Error { case invalidCommand, noSource, downloadsForbidden }
 
 private func json(_ object: Any) throws -> String {
@@ -176,6 +179,34 @@ private func execute(_ c: Command) async throws -> String {
     }
     guard let server = c.server, let url = URL(string: server),
           ["http", "https"].contains(url.scheme), url.host != nil else { throw CoreFailure.invalidCommand }
+    if c.operation == "stashPictures" || c.operation == "stashAlbums" {
+        let albums = c.operation == "stashAlbums"
+        let query = albums ? StashPhotoGraphQL.galleries : StashPhotoGraphQL.images
+        let limit = min(max(c.limit ?? 40, 1), 100)
+        var variables = ["filter": StashPhotoGraphQL.pageFilter(
+            page: max(c.page ?? 1, 1), size: limit, query: c.text, albums: albums
+        )]
+        if let gallery = c.parentID, !albums {
+            variables["image_filter"] = ["galleries": StashPhotoGraphQL.galleryCriterion(ids: [gallery])]
+        }
+        var request = try StashPhotoGraphQL.request(server: url, apiKey: c.stashKey, query: query, variables: variables)
+        request.timeoutInterval = 20
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw CoreFailure.invalidCommand
+        }
+        if albums {
+            let result = try JSONDecoder().decode(StashResponse<StashPhotoGraphQL.FindGalleriesResponse>.self, from: data).data.findGalleries
+            return try json(["protocolVersion": 1, "count": result.count, "items": result.galleries.map { gallery in
+                ["id": gallery.id, "title": gallery.displayName, "thumbnail": gallery.cover?.paths?.thumbnail ?? ""]
+            }])
+        }
+        let result = try JSONDecoder().decode(StashResponse<StashPhotoGraphQL.FindImagesResponse>.self, from: data).data.findImages
+        return try json(["protocolVersion": 1, "count": result.count, "items": result.images.map { image in
+            ["id": image.id, "title": image.title ?? "", "image": image.paths.image ?? "",
+             "thumbnail": image.paths.thumbnail ?? image.paths.image ?? ""]
+        }])
+    }
     let client = JellyfinHTTP(baseURL: url, authorization: c.authorization ?? "")
     func id(_ value: String?) throws -> String {
         guard let value, !value.isEmpty, value.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else {
@@ -294,18 +325,10 @@ private func execute(_ c: Command) async throws -> String {
         }
         if segments.isEmpty {
             let item = try JSONDecoder().decode(Item.self, from: await client.data("Users/\(user)/Items/\(itemID)"))
-            let chapters = (item.Chapters ?? []).compactMap { chapter -> (LibraryMediaSegment.Kind, Int64)? in
-                guard let name = chapter.Name, let start = chapter.StartPositionTicks,
-                      let kind = LibraryMediaSegment.Kind.chapterName(name) else { return nil }
-                return (kind, start)
-            }.sorted { $0.1 < $1.1 }
-            for (index, chapter) in chapters.enumerated() {
-                let end = index + 1 < chapters.count ? chapters[index + 1].1 : (item.RunTimeTicks ?? 0)
-                if end > chapter.1 {
-                    segments.append(LibraryMediaSegment(kind: chapter.0,
-                        startSeconds: Double(chapter.1) / 10_000_000, endSeconds: Double(end) / 10_000_000))
-                }
-            }
+            segments = LibrarySegmentSkipPolicy.chapterSegments(
+                (item.Chapters ?? []).map { ($0.Name, $0.StartPositionTicks) },
+                runtimeTicks: item.RunTimeTicks
+            )
         }
         segments.sort { $0.startSeconds < $1.startSeconds }
         return try json(["segments": segments.map { segment in

@@ -61,6 +61,26 @@ public enum LibrarySegmentSkipPolicy {
     /// SponsorBlock segment was marked wrongly, short enough not to linger.
     public static let undoSeconds: Double = 5
 
+    /// Named skip chapters end at the next timestamp, including ordinary or
+    /// unnamed chapters. Jellyfin supplies chapter positions in 100 ns ticks.
+    public static func chapterSegments(_ chapters: [(name: String?, startTicks: Int64?)],
+                                       runtimeTicks: Int64?) -> [LibraryMediaSegment] {
+        let ordered = chapters.compactMap { chapter -> (name: String?, start: Int64)? in
+            guard let start = chapter.startTicks, start >= 0 else { return nil }
+            return (chapter.name, start)
+        }.sorted { $0.start < $1.start }
+
+        return ordered.enumerated().compactMap { index, chapter in
+            guard let name = chapter.name, let kind = LibraryMediaSegment.Kind.chapterName(name) else { return nil }
+            let nextIndex = index + 1
+            let boundary = nextIndex < ordered.count ? ordered[nextIndex].start : (runtimeTicks ?? 0)
+            let end = runtimeTicks.map { min($0, boundary) } ?? boundary
+            guard end > chapter.start else { return nil }
+            return LibraryMediaSegment(kind: kind, startSeconds: Double(chapter.start) / 10_000_000,
+                                       endSeconds: Double(end) / 10_000_000)
+        }
+    }
+
     public static func eligible(_ segment: LibraryMediaSegment) -> Bool {
         segment.endSeconds - segment.startSeconds >= minimumLength
     }
