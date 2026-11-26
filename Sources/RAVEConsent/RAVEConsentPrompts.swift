@@ -38,12 +38,14 @@ struct RAVEConsentPrompts: ViewModifier {
 /// needs macOS 15 and visionOS 26.
 @available(macOS 15.0, visionOS 26.0, *)
 public struct RAVEConsentWindow: Scene {
-    private let title: String
+    private let title: LocalizedStringResource
 
-    public init(title: String = "Share Data") { self.title = title }
+    public init(title: LocalizedStringResource = LocalizedStringResource("Share Data", bundle: .atURL(Bundle.module.bundleURL))) {
+        self.title = title
+    }
 
     public var body: some Scene {
-        Window(title, id: RAVEConsentWindowPresenter.windowID) {
+        Window(Text(title), id: RAVEConsentWindowPresenter.windowID) {
             RAVEConsentView()
                 .onAppear { RAVEConsentWindowPresenter.shared.windowAppeared() }
                 .onDisappear { RAVEConsentWindowPresenter.shared.windowDisappeared() }

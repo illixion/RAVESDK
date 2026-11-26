@@ -25,6 +25,9 @@ import SwiftUI
 public protocol RAVETabItem: Hashable, Identifiable {
     /// Shown in the pill when selected, and as the accessibility/help label.
     var title: String { get }
+    /// Localized display label. Defaults to `title`; override when localizing tab titles
+    /// so `accessibilityIdentifier` can stay on the stable English `title` or enum case.
+    var localizedTitle: LocalizedStringResource { get }
     /// SF Symbol name.
     var systemImage: String { get }
     /// What XCUITest matches this tab on. Defaults to the title, which is
@@ -35,6 +38,10 @@ public protocol RAVETabItem: Hashable, Identifiable {
 
 public extension RAVETabItem where Self: RawRepresentable, Self.RawValue == String {
     var title: String { rawValue }
+}
+
+public extension RAVETabItem {
+    var localizedTitle: LocalizedStringResource { LocalizedStringResource(stringLiteral: title) }
 }
 
 public extension RAVETabItem where Self: Hashable {
@@ -81,7 +88,7 @@ public struct RAVETabBar<Tab: RAVETabItem, Accessory: View>: View {
         HStack(spacing: 8) {
             ForEach(tabs) { tab in
                 RAVETabBarButton(
-                    title: tab.title,
+                    title: tab.localizedTitle,
                     systemImage: tab.systemImage,
                     isSelected: selection == tab,
                     identifier: tab.accessibilityIdentifier,
@@ -119,7 +126,7 @@ public extension RAVETabBar where Accessory == EmptyView {
 
 /// One tab button. Icon only until selected, then icon + label in a glass pill.
 public struct RAVETabBarButton: View {
-    public let title: String
+    public let title: LocalizedStringResource
     public let systemImage: String
     public let isSelected: Bool
     /// Nil derives one from the title. See `RAVEA11y`.
@@ -127,7 +134,7 @@ public struct RAVETabBarButton: View {
     public let action: () -> Void
 
     public init(
-        title: String,
+        title: LocalizedStringResource,
         systemImage: String,
         isSelected: Bool,
         identifier: String? = nil,
@@ -138,6 +145,22 @@ public struct RAVETabBarButton: View {
         self.isSelected = isSelected
         self.identifier = identifier
         self.action = action
+    }
+
+    public init(
+        title: String,
+        systemImage: String,
+        isSelected: Bool,
+        identifier: String? = nil,
+        action: @escaping () -> Void
+    ) {
+        self.init(
+            title: LocalizedStringResource(stringLiteral: title),
+            systemImage: systemImage,
+            isSelected: isSelected,
+            identifier: identifier ?? RAVEA11y.tab(title),
+            action: action
+        )
     }
 
     public var body: some View {
@@ -163,7 +186,7 @@ public struct RAVETabBarButton: View {
         // The button is icon-only until selected, so without an explicit label
         // VoiceOver and XCUITest both see an SF Symbol name.
         .accessibilityLabel(title)
-        .accessibilityIdentifier(identifier ?? RAVEA11y.tab(title))
+        .accessibilityIdentifier(identifier ?? RAVEA11y.tab(title.key))
         .animation(.smooth(duration: 0.22), value: isSelected)
     }
 }
