@@ -1503,6 +1503,15 @@ right answer is to ship both and let the app choose.
 on users' devices. Existing blobs' field names and optionality are a constraint, not a
 style choice.
 
+**Localization (`scripts/l10n/`).** Shared localization tooling and conventions live in
+`scripts/l10n/`: `languages.json` (the canonical 14-language list), `glossary.json`
+(do-not-translate terms and app-specific forbidden words), and `check-l10n.py` (validates
+`.xcstrings` catalogs for missing languages, stale entries, format specifier mismatches,
+and forbidden terms; pass `--english-only` during English extraction). Every SwiftPM package
+declares `defaultLocalization: "en"`, and each UI target owns its own `.xcstrings` catalog.
+Consuming apps must declare the same languages in their main bundle for package translations
+to take effect.
+
 **Commits are unsigned.** This is a personal (Ixion) repo, so its pre-push hook requires
 signed commits and signing needs a physical key touch. Commit unsigned and leave signing
 and pushing to the user.

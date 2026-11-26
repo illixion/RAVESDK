@@ -13,6 +13,7 @@ let needsVergence: Set<String> = [
 
 let package = Package(
     name: "RAVESDK",
+    defaultLocalization: "en",
     // visionOS is the product focus. macOS is declared because nothing in
     // RAVENet is visionOS-specific and `swift test` needs a host platform to
     // build for — visionOS-only targets added later (RAVEUI) guard with

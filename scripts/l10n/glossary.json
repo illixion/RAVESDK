@@ -1,0 +1,34 @@
+{
+  "doNotTranslate": [
+    "Apparition",
+    "Hypnos",
+    "Convolution",
+    "Longwave",
+    "LambdaVision",
+    "RoboFrame",
+    "worldcast",
+    "LocalDevVPN",
+    "Tailscale",
+    "RemotePairing",
+    "Xcode",
+    "JIT",
+    "Apple Vision Pro",
+    "iPhone",
+    "iPad",
+    "Apple TV",
+    "visionOS",
+    "iOS",
+    "tvOS",
+    "macOS",
+    "watchOS"
+  ],
+  "forbiddenByApp": {
+    "hypnos": ["Dolby", "Atmos"],
+    "convolution": ["Dolby", "Atmos"]
+  },
+  "notes": [
+    "Keep product names and Apple platform names in English.",
+    "Never use 'Dolby' or 'Atmos' in user-facing text in Hypnos/Convolution, including in translations.",
+    "Internal error markers matched in code (e.g. DeveloperDiskImage.marker, AppLimit.marker) must remain unlocalized."
+  ]
+}
