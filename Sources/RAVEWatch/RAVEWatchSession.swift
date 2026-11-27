@@ -153,7 +153,7 @@ extension RAVEWatchSession: WCSessionDelegate {
         }
     }
 
-    #if os(iOS)
+    #if !os(watchOS)
     public func sessionDidBecomeInactive(_ session: WCSession) {}
 
     public func sessionDidDeactivate(_ session: WCSession) {
