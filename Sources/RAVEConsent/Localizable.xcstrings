@@ -1,0 +1,9 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "Share Data" : {
+      "comment" : "Title of the window that asks before personal data goes to a model (RAVEConsentWindow)."
+    }
+  },
+  "version" : "1.0"
+}

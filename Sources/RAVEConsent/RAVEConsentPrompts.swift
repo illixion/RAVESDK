@@ -40,8 +40,10 @@ struct RAVEConsentPrompts: ViewModifier {
 public struct RAVEConsentWindow: Scene {
     private let title: LocalizedStringResource
 
-    public init(title: LocalizedStringResource = LocalizedStringResource("Share Data", bundle: .atURL(Bundle.module.bundleURL))) {
-        self.title = title
+    /// `title` nil: "Share Data" from this package's own strings catalog. (A default argument can't
+    /// name `Bundle.module`, which is internal.)
+    public init(title: LocalizedStringResource? = nil) {
+        self.title = title ?? LocalizedStringResource("Share Data", bundle: .atURL(Bundle.module.bundleURL))
     }
 
     public var body: some Scene {

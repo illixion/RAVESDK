@@ -253,7 +253,9 @@ let package = Package(
         .testTarget(name: "RAVEHealthWorkoutTests", dependencies: ["RAVEHealthWorkout"]),
         .target(name: "RAVEWatch", dependencies: [.product(name: "DebugLog", package: "DebugTrace")]),
         .testTarget(name: "RAVEWatchTests", dependencies: ["RAVEWatch"]),
-        .target(name: "RAVEConsent", dependencies: [.product(name: "DebugLog", package: "DebugTrace")]),
+        // Its strings catalog is what RAVEConsentWindow's title reads through Bundle.module.
+        .target(name: "RAVEConsent", dependencies: [.product(name: "DebugLog", package: "DebugTrace")],
+                resources: [.process("Localizable.xcstrings")]),
         .testTarget(name: "RAVEConsentTests", dependencies: ["RAVEConsent"]),
         // The "Hi, I'm Ixion" support card: a one-time welcome sheet and an inline card for
         // Settings that point at GitHub Sponsors. No dependencies, so any app links it. The
