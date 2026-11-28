@@ -20,6 +20,10 @@ import SwiftUI
 ///
 /// `speed` is the host clock's playback speed: the pump ticks faster with it
 /// so a faster speed shows more frames a second (60 fps at 2×, 120).
+///
+/// `onEngine` hands the host the engine that draws the picture (nil when the
+/// view goes), so a host with a bigger screen can borrow its plane
+/// (`Pseudo3DStereoEngine.lendPicture`/`reclaimPicture`) without reloading.
 @available(visionOS 26.0, *)
 public struct RAVEExternalStereoVideoView: View {
     private let source: any PumpFrameSource
@@ -37,6 +41,7 @@ public struct RAVEExternalStereoVideoView: View {
     private let onProcessingBuffering: ((Bool) -> Void)?
     private let onPerformance: ((StereoPerformance) -> Void)?
     private let onFirstFrame: (() -> Void)?
+    private let onEngine: ((Pseudo3DStereoEngine?) -> Void)?
     @State private var engine = Pseudo3DStereoEngine()
 
     public init(source: any PumpFrameSource, settings: Pseudo3DSettings = .default,
@@ -51,7 +56,9 @@ public struct RAVEExternalStereoVideoView: View {
                 onToggleChrome: @escaping () -> Void = {},
                 onPerformance: ((StereoPerformance) -> Void)? = nil,
                 onProcessingBuffering: ((Bool) -> Void)? = nil,
-                onFirstFrame: (() -> Void)? = nil) {
+                onFirstFrame: (() -> Void)? = nil,
+                onEngine: ((Pseudo3DStereoEngine?) -> Void)? = nil) {
+        self.onEngine = onEngine
         self.onFirstFrame = onFirstFrame
         self.onProcessingBuffering = onProcessingBuffering
         self.onPerformance = onPerformance
@@ -87,6 +94,7 @@ public struct RAVEExternalStereoVideoView: View {
                 engine.sharedFields = sharedFields
                 engine.setRate(Float(speed))
                 engine.attach(frameSource: source, packedStereo: packedStereo)
+                onEngine?(engine)
             } update: { content in
                 engine.updateViewBounds(content.convert(geometry.frame(in: .local), from: .local, to: .scene))
             }
@@ -112,7 +120,10 @@ public struct RAVEExternalStereoVideoView: View {
         .onChange(of: speed) { _, value in engine.setRate(Float(value)) }
         .onChange(of: squareCorners) { _, value in engine.setSquareCorners(value) }
         .onChange(of: subtitles) { _, value in engine.setSubtitles(value) }
-        .onDisappear { engine.cleanup() }
+        .onDisappear {
+            onEngine?(nil)
+            engine.cleanup()
+        }
     }
 }
 #endif
