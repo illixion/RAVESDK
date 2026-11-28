@@ -464,6 +464,14 @@ public final class FilmVideoPlayer {
         #endif
     }
 
+    /// The renderer holds every frame it will take and the clock is stopped, so no more
+    /// picture can be buffered until the clock runs. Uncompressed frames (a decoded disc)
+    /// fill it after a fraction of a second, less than the transport's release margin.
+    public var rendererIsFull: Bool {
+        onSampleBuffer == nil && pictureSource != nil && !isClockRunning
+            && canEnqueue && !renderer.isReadyForMoreMediaData && bufferedUntil > currentTime
+    }
+
     /// The renderer can take samples: on visionOS only once a view holds its
     /// component (see `pictureAttached`).
     private var canEnqueue: Bool {
@@ -640,6 +648,13 @@ public final class FilmVideoPlayer {
                     try? await Task.sleep(for: .milliseconds(10))
                 }
                 while !canEnqueue || (onSampleBuffer == nil && !renderer.isReadyForMoreMediaData), decoderRecovery?.checkRenderer() != true, !Task.isCancelled {
+                    // The renderer drains only while the clock runs, and the transport
+                    // stops the clock when `bufferedUntil` (throttled to 0.5 s steps
+                    // while it runs) sits under its margin. Waiting here for a renderer
+                    // that waits for the clock held both for good: Big Screen entered
+                    // on an MVC disc, headset, 2026-11-28 (queued 257.65 s, published
+                    // 257.31 s, playhead 257.21 s). Stopped, publish what is queued.
+                    if !isClockRunning, bufferedUntil < queuedUntil { bufferedUntil = queuedUntil }
                     try? await Task.sleep(for: .milliseconds(5))
                 }
                 guard !Task.isCancelled else { return }
@@ -649,7 +664,11 @@ public final class FilmVideoPlayer {
                 if onSampleBuffer == nil { renderer.enqueue(frame.picture) }
                 let end = CMSampleBufferGetPresentationTimeStamp(frame.picture) + CMSampleBufferGetDuration(frame.picture)
                 queuedUntil = max(queuedUntil, end.seconds)
-                if queuedUntil - bufferedUntil >= 0.5 || !isClockRunning { bufferedUntil = queuedUntil }
+                // Throttled to 0.5 s steps while the clock runs, except when little is
+                // queued: a decoded picture's renderer takes only ~0.4 s, so a stale
+                // value sat under the transport's 0.15 s margin and held the clock every
+                // 0.13 s (MVC disc on Big Screen, headset, 2026-11-28).
+                if queuedUntil - bufferedUntil >= 0.5 || !isClockRunning || queuedUntil - currentTime < 1 { bufferedUntil = queuedUntil }
                 if !primed {
                     primed = true
                     startTask = Task { [weak self] in

@@ -116,7 +116,10 @@ public final class FilmPlayer {
                 guard self.isPlaying, self.video.isPrimed else { continue }
                 let time = self.currentTime
                 let margin = (self.mediaHeld ? 0.5 : 0.15) * self.speed
-                var ready = self.video.bufferedUntil >= min(self.duration - 0.05, time + margin)
+                // A full renderer can take no more until the clock runs, however long the
+                // margin: holding for it is a deadlock (MVC disc on Big Screen, 2026-11-28:
+                // 0.26 s queued, 0.5 s wanted).
+                var ready = self.video.bufferedUntil >= min(self.duration - 0.05, time + margin) || self.video.rendererIsFull
                 if let audio = self.audio, let scene = self.scene {
                     // The audio renderer leads the visible picture by route
                     // latency. Inspect its actual read position at boundaries.
