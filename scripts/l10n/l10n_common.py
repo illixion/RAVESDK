@@ -14,9 +14,11 @@ L10N_DIR = Path(__file__).resolve().parent
 
 # A printf/String(format:) specifier as Xcode writes them into catalogs: optional
 # positional index (%2$@), flags, width, precision, length modifier, conversion.
-# `%%` is a literal percent and is not a specifier.
+# `%%` is a literal percent and is not a specifier. The space and ' flags are left
+# out: no UI string uses them, and with them "100% for" read as a `% f` specifier
+# (a string with no arguments keeps its literal %, unescaped).
 FORMAT_SPEC_RE = re.compile(
-    r"%(?!%)(?:(\d+)\$)?[-+ 0#']*\d*(?:\.\d+)?(?:ll|l|hh|h|z|t|j|q|L)?[@dDiuUxXoOfFeEgGaAcCsSp]"
+    r"%(?!%)(?:(\d+)\$)?[-+0#]*\d*(?:\.\d+)?(?:ll|l|hh|h|z|t|j|q|L)?[@dDiuUxXoOfFeEgGaAcCsSp]"
 )
 INTEGER_CONVERSIONS = set("dDiuUxXoO")
 
@@ -61,7 +63,7 @@ def format_specs(text: str) -> list[str]:
     out = []
     for m in FORMAT_SPEC_RE.finditer(text):
         spec = m.group(0)
-        spec = re.sub(r"^%(\d+\$)?[-+ 0#']*\d*(?:\.\d+)?", "", spec)
+        spec = re.sub(r"^%(\d+\$)?[-+0#]*\d*(?:\.\d+)?", "", spec)
         out.append(spec)
     return out
 
