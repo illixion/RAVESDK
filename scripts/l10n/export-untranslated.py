@@ -56,6 +56,9 @@ the answer is an object with exactly the listed categories, e.g.
   Developer Mode, Trust This Computer, Wi-Fi, Shortcuts, Face ID).
 - Use the app's register: concise, friendly, the formal/polite form where the language
   has one in software UI (German "Sie", Japanese desu/masu, Russian "вы" lowercase).
+- An item with `phrases` is a list of Siri / App Shortcuts phrases: answer with a list of
+  natural spoken phrases in the language (as many as fit, at least one), each containing
+  ${applicationName}, and ${...} parameters only where the English used them.
 - An item without `plural` that contains a count (%lld next to other arguments) gets one
   form only: phrase it so it reads right for any number ("Apps: %lld").
 - Keep the length close to the English on buttons, tabs and titles.
@@ -120,8 +123,11 @@ def main() -> int:
                 continue
             en = source_text(key, entry, source_lang)
             en_plural = source_plural(entry, source_lang)
+            en_set = ((entry.get("localizations") or {}).get(source_lang) or {}).get("stringSet")
             loc = (entry.get("localizations") or {}).get(lang)
             states = {u.get("state") for _, u in string_units(loc)} if loc else set()
+            if loc and isinstance(loc.get("stringSet"), dict):
+                states.add(loc["stringSet"].get("state"))
 
             if lang == source_lang:
                 # English pass: only strings counting one integer that have no plural forms yet.
@@ -135,13 +141,17 @@ def main() -> int:
             elif loc and states and states <= {"translated", "reviewed", "needs_review"}:
                 continue
 
-            plural = (lang == source_lang) or bool(en_plural) or single_count(en)
+            if en_set and lang == source_lang:
+                continue
+            plural = not en_set and ((lang == source_lang) or bool(en_plural) or single_count(en))
             item = {
                 "id": len(items) + 1,
                 "catalog": cat["path"],
                 "key": key,
-                "en": en_plural if en_plural else en,
+                "en": en_set["values"] if en_set else (en_plural if en_plural else en),
             }
+            if en_set:
+                item["phrases"] = True
             if entry.get("comment"):
                 item["comment"] = entry["comment"]
             where = where_map.get(key, [])[:3]
@@ -150,7 +160,9 @@ def main() -> int:
                 item["code"] = code_line(repo, where[0], cache)
             if plural:
                 item["plural"] = PLURAL_CATEGORIES[lang]
-            if args.review and loc:
+            if args.review and loc and isinstance(loc.get("stringSet"), dict):
+                item["current"] = loc["stringSet"].get("values", [])
+            elif args.review and loc:
                 units = string_units(loc)
                 if len(units) == 1 and units[0][0] == "":
                     item["current"] = units[0][1].get("value", "")
@@ -185,7 +197,14 @@ def main() -> int:
         p = out_dir / name
         p.write_text(json.dumps(doc, indent=1, ensure_ascii=False), encoding="utf-8")
         written.append(p)
-    words = sum(len((i["en"] if isinstance(i["en"], str) else i["en"].get("other", "")).split()) for i in items)
+    def english_words(en) -> int:
+        if isinstance(en, str):
+            return len(en.split())
+        if isinstance(en, list):
+            return sum(len(v.split()) for v in en)
+        return len(en.get("other", "").split())
+
+    words = sum(english_words(i["en"]) for i in items)
     print(f"export-untranslated: {len(items)} items (~{words} English words) for {lang} -> {', '.join(map(str, written))}")
     return 0
 

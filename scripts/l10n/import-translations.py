@@ -125,8 +125,9 @@ def main() -> int:
             if answer is None:
                 if args.accept_unchanged and lang in locs:
                     def mark(node):
-                        if isinstance(node.get("stringUnit"), dict):
-                            node["stringUnit"]["state"] = args.state
+                        for unit_kind in ("stringUnit", "stringSet"):
+                            if isinstance(node.get(unit_kind), dict):
+                                node[unit_kind]["state"] = args.state
                         for group in (node.get("variations") or {}).values():
                             for sub in group.values():
                                 mark(sub)
@@ -137,6 +138,19 @@ def main() -> int:
                 continue
 
             en = item["en"]
+            if item.get("phrases"):
+                tokens = set(re.findall(r"\$\{\w+\}", " ".join(en)))
+                if not isinstance(answer, list) or not answer or not all(isinstance(a, str) and a.strip() for a in answer):
+                    errors.append(f"{label}: phrases answer must be a non-empty list of strings")
+                    continue
+                bad = [a for a in answer if "${applicationName}" not in a
+                       or not set(re.findall(r"\$\{\w+\}", a)) <= tokens]
+                if bad:
+                    errors.append(f"{label}: each phrase needs ${{applicationName}} and only {sorted(tokens)}: {bad}")
+                    continue
+                locs[lang] = {"stringSet": {"state": args.state, "values": answer}}
+                written += 1
+                continue
             if item.get("plural"):
                 if not isinstance(answer, dict) or set(answer) != set(categories):
                     errors.append(f"{label}: plural answer needs exactly {categories}, got "
