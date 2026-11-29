@@ -2,7 +2,11 @@
 """Validate Xcode String Catalogs (.xcstrings) against RAVESDK l10n conventions.
 
 Usage:
-  check-l10n.py [--english-only] [--app <name>] <path-to.xcstrings-or-dir>...
+  check-l10n.py --config <repo>/l10n.json [--english-only] [--require-reviewed]
+  check-l10n.py [--english-only] [--app <name>] [--languages de,ja,ru] <path-to.xcstrings-or-dir>...
+
+Translations an agent made are written as needs_review: they are reported as a
+count, and fail only with --require-reviewed.
 """
 
 from __future__ import annotations
@@ -14,7 +18,16 @@ import sys
 from pathlib import Path
 
 L10N_DIR = Path(__file__).resolve().parent
-FORMAT_SPEC_RE = re.compile(r"%(?:\d+\$)?(?:ll|l|h|hh|z|t|j)?[@dDuUxXoOfeEgGcCsSp]")
+sys.path.insert(0, str(L10N_DIR))
+from l10n_common import (  # noqa: E402
+    INTEGER_CONVERSIONS,
+    PLURAL_CATEGORIES,
+    is_translatable,
+    load_app_config,
+    source_text,
+    spec_multiset,
+    string_units,
+)
 
 
 def load_config() -> tuple[str, list[str], dict]:
@@ -60,22 +73,20 @@ def extract_values(loc: dict) -> list[str]:
     return values
 
 
-def format_specs(text: str) -> list[str]:
-    return sorted(FORMAT_SPEC_RE.findall(text))
-
-
 def check_catalog(
     path: Path,
     source_lang: str,
     required_langs: list[str],
     forbidden: list[str],
     english_only: bool,
-) -> list[str]:
+    require_reviewed: bool = False,
+) -> tuple[list[str], list[str]]:
     errors: list[str] = []
+    warnings: list[str] = []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
-        return [f"{path}: invalid JSON: {exc}"]
+        return [f"{path}: invalid JSON: {exc}"], []
 
     if data.get("sourceLanguage") != source_lang:
         errors.append(f"{path}: sourceLanguage is {data.get('sourceLanguage')!r}, expected {source_lang!r}")
@@ -89,7 +100,7 @@ def check_catalog(
         if entry.get("extractionState") == "stale":
             errors.append(f"{path}: stale key {key!r} (remove stale entries so dead/internal strings do not ship)")
             continue
-        if entry.get("shouldTranslate") is False:
+        if not is_translatable(key, entry):
             continue
 
         locs = entry.get("localizations", {})
@@ -104,58 +115,92 @@ def check_catalog(
         if english_only:
             continue
 
-        src_specs = format_specs(en_values[0])
+        src_specs = spec_multiset(source_text(key, entry, source_lang))
+        src_non_int = sorted(s for s in src_specs if s[-1] not in INTEGER_CONVERSIONS)
         for lang in target_langs:
             loc = locs.get(lang)
             if not isinstance(loc, dict):
                 errors.append(f"{path}: key {key!r} missing language {lang!r}")
                 continue
-            unit = loc.get("stringUnit")
-            if isinstance(unit, dict):
+            plural = (loc.get("variations") or {}).get("plural")
+            if isinstance(plural, dict):
+                want = set(PLURAL_CATEGORIES.get(lang, []))
+                if want and set(plural) != want:
+                    errors.append(f"{path}: key {key!r} ({lang}) plural categories {sorted(plural)} != {sorted(want)}")
+            for vpath, unit in string_units(loc):
                 state = unit.get("state")
-                if state not in {"translated", "reviewed"}:
-                    errors.append(f"{path}: key {key!r} ({lang}) has state {state!r}")
                 val = unit.get("value", "")
+                where = f"{lang}{' ' + vpath if vpath else ''}"
+                if state == "needs_review":
+                    (errors if require_reviewed else warnings).append(f"{path}: key {key!r} ({where}) needs review")
+                elif state not in {"translated", "reviewed"}:
+                    errors.append(f"{path}: key {key!r} ({where}) has state {state!r}")
                 if not val.strip():
-                    errors.append(f"{path}: key {key!r} ({lang}) has empty translation")
-                elif format_specs(val) != src_specs:
-                    errors.append(
-                        f"{path}: key {key!r} ({lang}) format specifiers {format_specs(val)} != source {src_specs}"
-                    )
-            for val in extract_values(loc):
+                    errors.append(f"{path}: key {key!r} ({where}) has empty translation")
+                    continue
+                got = spec_multiset(val)
+                if vpath.startswith("substitutions"):
+                    continue
+                if vpath.endswith("plural.one") and lang in {"en", "de", "nl", "es", "it", "pt-BR", "fr"}:
+                    ok = sorted(s for s in got if s[-1] not in INTEGER_CONVERSIONS) == src_non_int
+                else:
+                    ok = got == src_specs or "substitutions" in loc
+                if not ok:
+                    errors.append(f"{path}: key {key!r} ({where}) format specifiers {got} != source {src_specs}")
                 for term in forbidden:
                     if re.search(rf"\b{re.escape(term)}\b", val, re.IGNORECASE):
-                        errors.append(f"{path}: key {key!r} ({lang}) contains forbidden term {term!r}")
+                        errors.append(f"{path}: key {key!r} ({where}) contains forbidden term {term!r}")
 
-    return errors
+    return errors, warnings
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--english-only", action="store_true", help="Only validate source language and stale/forbidden checks")
     parser.add_argument("--app", default="", help="App name for app-specific forbidden terms (e.g. hypnos)")
-    parser.add_argument("paths", nargs="+", help="One or more .xcstrings files or directories")
+    parser.add_argument("--config", help="A repo's l10n.json: its catalogs, app name and languages")
+    parser.add_argument("--languages", help="Comma-separated languages to require (default: the config's, else languages.json)")
+    parser.add_argument("--require-reviewed", action="store_true", help="Fail on needs_review translations instead of warning")
+    parser.add_argument("paths", nargs="*", help="One or more .xcstrings files or directories")
     args = parser.parse_args()
 
     source_lang, required_langs, glossary = load_config()
-    forbidden = glossary.get("forbiddenByApp", {}).get(args.app.lower(), [])
-    catalogs = collect_catalogs(args.paths)
+    app = args.app
+    paths = list(args.paths)
+    if args.config:
+        config, repo = load_app_config(args.config)
+        app = app or config.get("app", "")
+        paths += [str(repo / c["path"]) for c in config.get("catalogs", [])]
+        if config.get("languages"):
+            required_langs = [source_lang] + [l for l in config["languages"] if l != source_lang]
+    if args.languages:
+        required_langs = [source_lang] + [l for l in args.languages.split(",") if l and l != source_lang]
+    if not paths:
+        parser.error("give --config or catalog paths")
+    forbidden = glossary.get("forbiddenByApp", {}).get(app.lower(), [])
+    catalogs = collect_catalogs(paths)
 
     if not catalogs:
         print("check-l10n: no .xcstrings files found", file=sys.stderr)
         return 1
 
     all_errors: list[str] = []
+    all_warnings: list[str] = []
     for catalog in catalogs:
-        all_errors.extend(check_catalog(catalog, source_lang, required_langs, forbidden, args.english_only))
+        errs, warns = check_catalog(catalog, source_lang, required_langs, forbidden, args.english_only, args.require_reviewed)
+        all_errors.extend(errs)
+        all_warnings.extend(warns)
 
+    if all_warnings:
+        print(f"check-l10n: {len(all_warnings)} translation(s) still need review", file=sys.stderr)
     if all_errors:
         for err in all_errors:
             print(f"ERROR: {err}", file=sys.stderr)
         print(f"check-l10n: {len(all_errors)} issue(s) across {len(catalogs)} catalog(s)", file=sys.stderr)
         return 1
 
-    print(f"check-l10n: OK ({len(catalogs)} catalog(s), {len(required_langs)} languages)")
+    langs = "English only" if args.english_only else ", ".join(required_langs)
+    print(f"check-l10n: OK ({len(catalogs)} catalog(s); {langs})")
     return 0
 
 

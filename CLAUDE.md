@@ -1512,6 +1512,32 @@ declares `defaultLocalization: "en"`, and each UI target owns its own `.xcstring
 Consuming apps must declare the same languages in their main bundle for package translations
 to take effect.
 
+An app opts in with an `l10n.json` at its repo root (Apparition's is the reference): `app` (for
+forbidden terms), `languages` (the subset it ships so far), `catalogs` (path, owning targets, and
+`"sync": false` for catalogs Xcode doesn't fill from source, such as InfoPlist and AppShortcuts),
+`sync` (project or workspace, scheme, configuration, destinations, extra build settings), and
+`doNotTranslate` and `translatorNotes` for the translator. The workflow, all from the app's repo:
+
+1. `sync-catalog.py --config l10n.json` builds every destination in the shipping configuration
+   into `build/dd-l10n` and runs `xcrun xcstringstool sync`, which is what Xcode's editor does on
+   build and `xcodebuild` doesn't. It removes stale entries (they ship otherwise) and writes
+   `build/l10n/locations.json`. Sync only from the public build: a sideload or internal build's
+   strings would land in the public catalog. `xcstringstool sync` merges a table only into the
+   catalog whose file name matches it; with another name it exits 0 and adds nothing.
+2. `export-untranslated.py --config l10n.json --lang de [--chunk 200]` writes work files under
+   `build/l10n/work/`: each item has an id, the English, the comment, file:line and the source
+   line. `--lang en` lists strings counting one number that still need English plural forms.
+3. The translator writes an answers file `{"<id>": "...", "<id>": {"one": ..., "other": ...}}`.
+4. `import-translations.py --config l10n.json --work W --answers A` checks specifiers (positional
+   reordering allowed), plural categories, glossary terms and forbidden words, writes what passes
+   as `needs_review`, and lists the rest. A review pass exports with `--review` and imports with
+   `--state translated --accept-unchanged`.
+5. `check-l10n.py --config l10n.json` must pass; `needs_review` is a warning unless
+   `--require-reviewed`.
+
+Each language's work and answers files are separate, and only the import writes the catalog, so
+one agent per language can translate in parallel; run the imports one after another.
+
 **Commits are unsigned.** This is a personal (Ixion) repo, so its pre-push hook requires
 signed commits and signing needs a physical key touch. Commit unsigned and leave signing
 and pushing to the user.
