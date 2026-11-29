@@ -24,11 +24,13 @@
   ],
   "forbiddenByApp": {
     "hypnos": ["Dolby", "Atmos"],
-    "convolution": ["Dolby", "Atmos"]
+    "convolution": ["Dolby", "Atmos"],
+    "longwave": ["VRChat", "sidecar", "PCVR_UNLOCKED"]
   },
   "notes": [
     "Keep product names and Apple platform names in English.",
     "Never use 'Dolby' or 'Atmos' in user-facing text in Hypnos/Convolution, including in translations.",
+    "Longwave's release bundles must not contain 'VRChat', 'sidecar' or 'PCVR_UNLOCKED' (scripts/check-app-strings.sh), in any language.",
     "Internal error markers matched in code (e.g. DeveloperDiskImage.marker, AppLimit.marker) must remain unlocalized."
   ]
 }
