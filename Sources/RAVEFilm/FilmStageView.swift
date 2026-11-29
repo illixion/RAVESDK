@@ -108,6 +108,7 @@ public final class FilmStage {
     private var observers: [NSObjectProtocol] = []
     #if os(visionOS)
     private var renderProgress: (frames: Int, deadline: ContinuousClock.Instant)?
+    private var nextRenderRecovery: ContinuousClock.Instant?
     #endif
 
     private let logger = DebugLogger(subsystem: "com.illixion.hypnos", category: "FilmStage")
@@ -203,6 +204,7 @@ public final class FilmStage {
         builtFor = nil
         #if os(visionOS)
         renderProgress = nil
+        nextRenderRecovery = nil
         #endif
     }
 
@@ -285,16 +287,24 @@ public final class FilmStage {
         }
         let now = ContinuousClock.now
         let frames = audio.renderedFrames.load(ordering: .relaxed)
-        guard let progress = renderProgress, progress.frames == frames else {
-            renderProgress = (frames, now + .seconds(2))
+        guard let progress = renderProgress else {
+            // Recover quickly if callbacks don't return when the picture
+            // restarts after a pause or buffering.
+            renderProgress = (frames, now + .milliseconds(400))
             return
         }
-        guard now >= progress.deadline else { return }
+        if progress.frames != frames {
+            renderProgress = (frames, now + .seconds(2))
+            nextRenderRecovery = nil
+            return
+        }
+        guard now >= progress.deadline, nextRenderRecovery.map({ now >= $0 }) ?? true else { return }
         logger.notice("Film audio stopped rendering during playback; rebuilding the generators")
         teardown()
         buildIfNeeded()
         // Give RealityKit time to start again and bound retries while unavailable.
-        renderProgress = (frames, now + .seconds(5))
+        renderProgress = (frames, now + .seconds(2))
+        nextRenderRecovery = now + .seconds(5)
     }
     #endif
 
