@@ -12,3 +12,6 @@ DerivedData/
 
 # xcodebuild output (the visionOS build line writes here)
 build/
+
+# Python bytecode (scripts/l10n)
+__pycache__/
