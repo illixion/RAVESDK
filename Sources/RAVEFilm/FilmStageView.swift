@@ -106,6 +106,9 @@ public final class FilmStage {
     /// An interruption began and the generators haven't been rebuilt since.
     private var interrupted = false
     private var observers: [NSObjectProtocol] = []
+    #if os(visionOS)
+    private var renderProgress: (frames: Int, deadline: ContinuousClock.Instant)?
+    #endif
 
     private let logger = DebugLogger(subsystem: "com.illixion.hypnos", category: "FilmStage")
 
@@ -196,6 +199,9 @@ public final class FilmStage {
         entities.removeAll()
         roomEntities.removeAll()
         builtFor = nil
+        #if os(visionOS)
+        renderProgress = nil
+        #endif
     }
 
     /// (Re)builds the generators when the player's audio changes (a new film).
@@ -266,6 +272,30 @@ public final class FilmStage {
         logger.info("Built \(controllers.count) generators for \(player.elements.count) elements")
     }
 
+    #if os(visionOS)
+    /// Tracking loss can stop RealityKit's render callbacks without an audio
+    /// session notification. Recreate the generators on the existing timeline.
+    private func recoverStalledGenerators() {
+        guard player.isPlaying, let audio = player.audio,
+              audio.playing.load(ordering: .relaxed) else {
+            renderProgress = nil
+            return
+        }
+        let now = ContinuousClock.now
+        let frames = audio.renderedFrames.load(ordering: .relaxed)
+        guard let progress = renderProgress, progress.frames == frames else {
+            renderProgress = (frames, now + .seconds(2))
+            return
+        }
+        guard now >= progress.deadline else { return }
+        logger.notice("Film audio stopped rendering during playback; rebuilding the generators")
+        teardown()
+        buildIfNeeded()
+        // Give RealityKit time to start again and bound retries while unavailable.
+        renderProgress = (frames, now + .seconds(5))
+    }
+    #endif
+
     private func tick() {
         #if !os(macOS)
         if interrupted, player.isPlaying {
@@ -276,6 +306,7 @@ public final class FilmStage {
         buildIfNeeded()
         player.tick()
         #if os(visionOS)
+        recoverStalledGenerators()
         if let roomPose {
             if let pose = roomPose() { room.setTransformMatrix(pose, relativeTo: nil) }
         } else {
