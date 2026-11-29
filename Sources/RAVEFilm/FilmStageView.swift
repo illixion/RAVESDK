@@ -178,7 +178,9 @@ public final class FilmStage {
             let options = rawOptions.map(AVAudioSession.InterruptionOptions.init(rawValue:)) ?? []
             logger.info("Interruption ended (resume: \(options.contains(.shouldResume))); rebuilding the generators")
             recoverFromInterruption()
-            if options.contains(.shouldResume) { player.play() }
+            // In follower mode the video window owns resume, even when the
+            // audio session allows playback again.
+            if options.contains(.shouldResume), !player.isFollowing { player.play() }
         @unknown default:
             break
         }
