@@ -1538,6 +1538,29 @@ forbidden terms), `languages` (the subset it ships so far), `catalogs` (path, ow
 Each language's work and answers files are separate, and only the import writes the catalog, so
 one agent per language can translate in parallel; run the imports one after another.
 
+Non-Xcode surfaces use one plain JSON catalog each. Set `"kind": "json"` alongside its
+path in `catalogs`. Xcode catalogs default to `"kind": "xcstrings"`. The JSON catalog
+maps stable keys to English, optional translator context, and per-language translations.
+
+```json
+{
+  "library.openDevice": {
+    "en": "Open {device}",
+    "comment": "Button that opens the selected device.",
+    "translations": {
+      "de": { "value": "{device} öffnen", "state": "translated" }
+    }
+  }
+}
+```
+
+Keep each named placeholder, including repeated occurrences. Order can vary by language.
+Export, import, and check use the same glossary and review workflow as Xcode. Sync skips
+JSON catalogs. Ship the catalog with the surface and fall back to `en` for a missing
+translation. A destination that needs a different Xcode scheme (such as a standalone
+watchOS app) can override the default scheme using `sync.destinationSchemes` with the
+destination string as its key.
+
 **Commits are unsigned.** This is a personal (Ixion) repo, so its pre-push hook requires
 signed commits and signing needs a physical key touch. Commit unsigned and leave signing
 and pushing to the user.

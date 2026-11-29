@@ -116,21 +116,22 @@ def main() -> int:
     # while this process runs (see "Build output goes inside the checkout" in ~/Projects/CLAUDE.md).
     (derived / ".in-use").write_text(str(os.getpid()))
 
+    destinations = args.destination or sync["destinations"]
     if not args.no_build:
-        destinations = args.destination or sync["destinations"]
         for i, dest in enumerate(destinations):
-            if not run_build(repo, sync, dest, derived, out_dir / f"xcodebuild-{i}.log"):
+            settings = {**sync, "scheme": sync.get("destinationSchemes", {}).get(dest, sync["scheme"])}
+            if not run_build(repo, settings, dest, derived, out_dir / f"xcodebuild-{i}.log"):
                 return 1
 
     locations: dict[str, dict[str, list[str]]] = {}
     status = 0
     for cat in config["catalogs"]:
-        if not cat.get("sync", True):
+        if cat.get("kind", "xcstrings") != "xcstrings" or not cat.get("sync", True):
             continue
         path = repo / cat["path"]
         files = stringsdata_for(
             derived, cat["targets"],
-            product_dirs(sync.get("configuration", "Release"), args.destination or sync["destinations"]),
+            product_dirs(sync.get("configuration", "Release"), destinations),
         )
         if not files:
             print(f"sync-catalog: no .stringsdata for {cat['targets']} under {derived}", file=sys.stderr)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate Xcode String Catalogs (.xcstrings) against RAVESDK l10n conventions.
+"""Validate Xcode and plain JSON catalogs against RAVESDK l10n conventions.
 
 Usage:
   check-l10n.py --config <repo>/l10n.json [--english-only] [--require-reviewed]
@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from pathlib import Path
 
@@ -21,12 +20,15 @@ L10N_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(L10N_DIR))
 from l10n_common import (  # noqa: E402
     INTEGER_CONVERSIONS,
+    NAMED_PLACEHOLDER_RE,
     PLURAL_CATEGORIES,
     is_translatable,
     load_app_config,
+    read_catalog,
     source_text,
     spec_multiset,
     string_units,
+    term_problems,
 )
 
 
@@ -80,11 +82,13 @@ def check_catalog(
     forbidden: list[str],
     english_only: bool,
     require_reviewed: bool = False,
+    kind: str = "xcstrings",
+    terms: list[str] = (),
 ) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = read_catalog(path, kind)
     except Exception as exc:
         return [f"{path}: invalid JSON: {exc}"], []
 
@@ -100,7 +104,7 @@ def check_catalog(
         if entry.get("extractionState") == "stale":
             errors.append(f"{path}: stale key {key!r} (remove stale entries so dead/internal strings do not ship)")
             continue
-        if not is_translatable(key, entry):
+        if kind == "xcstrings" and not is_translatable(key, entry):
             continue
 
         locs = entry.get("localizations", {})
@@ -108,9 +112,8 @@ def check_catalog(
         en_values = extract_values(en_loc) or [key]
 
         for val in en_values:
-            for term in forbidden:
-                if re.search(rf"\b{re.escape(term)}\b", val, re.IGNORECASE):
-                    errors.append(f"{path}: key {key!r} ({source_lang}) contains forbidden term {term!r}")
+            for problem in term_problems(val, val, (), forbidden):
+                errors.append(f"{path}: key {key!r} ({source_lang}) {problem}")
 
         if english_only:
             continue
@@ -135,8 +138,16 @@ def check_catalog(
                     (errors if require_reviewed else warnings).append(f"{path}: key {key!r} ({where}) needs review")
                 elif state not in {"translated", "reviewed"}:
                     errors.append(f"{path}: key {key!r} ({where}) has state {state!r}")
-                if not val.strip():
+                if not isinstance(val, str) or not val.strip():
                     errors.append(f"{path}: key {key!r} ({where}) has empty translation")
+                    continue
+                if kind == "json":
+                    actual = sorted(NAMED_PLACEHOLDER_RE.findall(val))
+                    expected = sorted(NAMED_PLACEHOLDER_RE.findall(en_values[0]))
+                    if actual != expected:
+                        errors.append(f"{path}: key {key!r} ({where}) named placeholders {actual} != source {expected}")
+                    for problem in term_problems(val, en_values[0], terms, forbidden):
+                        errors.append(f"{path}: key {key!r} ({where}) {problem}")
                     continue
                 got = spec_multiset(val)
                 if vpath.startswith("substitutions"):
@@ -147,9 +158,8 @@ def check_catalog(
                     ok = got == src_specs or "substitutions" in loc
                 if not ok:
                     errors.append(f"{path}: key {key!r} ({where}) format specifiers {got} != source {src_specs}")
-                for term in forbidden:
-                    if re.search(rf"\b{re.escape(term)}\b", val, re.IGNORECASE):
-                        errors.append(f"{path}: key {key!r} ({where}) contains forbidden term {term!r}")
+                for problem in term_problems(val, en_values[0], (), forbidden):
+                    errors.append(f"{path}: key {key!r} ({where}) {problem}")
 
     return errors, warnings
 
@@ -166,28 +176,28 @@ def main() -> int:
 
     source_lang, required_langs, glossary = load_config()
     app = args.app
-    paths = list(args.paths)
+    catalogs = {path.resolve(): "xcstrings" for path in collect_catalogs(args.paths)}
+    terms = glossary.get("doNotTranslate", [])
     if args.config:
         config, repo = load_app_config(args.config)
         app = app or config.get("app", "")
-        paths += [str(repo / c["path"]) for c in config.get("catalogs", [])]
+        catalogs.update({(repo / c["path"]).resolve(): c.get("kind", "xcstrings") for c in config["catalogs"]})
+        terms += config.get("doNotTranslate", [])
         if config.get("languages"):
             required_langs = [source_lang] + [l for l in config["languages"] if l != source_lang]
     if args.languages:
         required_langs = [source_lang] + [l for l in args.languages.split(",") if l and l != source_lang]
-    if not paths:
-        parser.error("give --config or catalog paths")
     forbidden = glossary.get("forbiddenByApp", {}).get(app.lower(), [])
-    catalogs = collect_catalogs(paths)
 
     if not catalogs:
-        print("check-l10n: no .xcstrings files found", file=sys.stderr)
+        print("check-l10n: no catalogs found", file=sys.stderr)
         return 1
 
     all_errors: list[str] = []
     all_warnings: list[str] = []
-    for catalog in catalogs:
-        errs, warns = check_catalog(catalog, source_lang, required_langs, forbidden, args.english_only, args.require_reviewed)
+    for catalog, kind in catalogs.items():
+        errs, warns = check_catalog(catalog, source_lang, required_langs, forbidden,
+                                    args.english_only, args.require_reviewed, kind, terms)
         all_errors.extend(errs)
         all_warnings.extend(warns)
 

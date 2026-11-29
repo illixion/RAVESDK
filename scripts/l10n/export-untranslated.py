@@ -51,6 +51,7 @@ the answer is an object with exactly the listed categories, e.g.
 {"one": "...", "few": "...", "many": "...", "other": "..."}.
 - Keep every format specifier (%@, %lld, %1$@, %.1f, %%). Reorder them with positional
   indices (%2$@ ... %1$@) when the sentence needs another order.
+- Keep every named placeholder ({name}) unchanged. You may reorder them.
 - Keep `doNotTranslate` terms exactly as written.
 - Match the platform's own wording for system UI the text points to (Settings paths,
   Developer Mode, Trust This Computer, Wi-Fi, Shortcuts, Face ID).
@@ -115,11 +116,12 @@ def main() -> int:
         if not (repo / cat["path"]).exists():
             print(f"export-untranslated: {cat['path']} doesn't exist yet, skipped", file=sys.stderr)
             continue
-        catalog = read_catalog(repo / cat["path"])
+        kind = cat.get("kind", "xcstrings")
+        catalog = read_catalog(repo / cat["path"], kind)
         where_map = locations.get(cat["path"], {})
         for key in sorted(catalog.get("strings", {})):
             entry = catalog["strings"][key]
-            if not isinstance(entry, dict) or not is_translatable(key, entry):
+            if not isinstance(entry, dict) or (kind == "xcstrings" and not is_translatable(key, entry)):
                 continue
             en = source_text(key, entry, source_lang)
             en_plural = source_plural(entry, source_lang)
@@ -131,7 +133,7 @@ def main() -> int:
 
             if lang == source_lang:
                 # English pass: only strings counting one integer that have no plural forms yet.
-                if en_plural or not single_count(key) or not cat.get("sync", True):
+                if kind != "xcstrings" or en_plural or not single_count(key) or not cat.get("sync", True):
                     continue
                 if (entry.get("localizations") or {}).get(source_lang, {}).get("stringUnit"):
                     continue  # English differs from the key on purpose; leave it
@@ -143,7 +145,9 @@ def main() -> int:
 
             if en_set and lang == source_lang:
                 continue
-            plural = not en_set and ((lang == source_lang) or bool(en_plural) or single_count(en))
+            plural = kind == "xcstrings" and not en_set and (
+                lang == source_lang or bool(en_plural) or single_count(en)
+            )
             item = {
                 "id": len(items) + 1,
                 "catalog": cat["path"],

@@ -21,6 +21,7 @@ FORMAT_SPEC_RE = re.compile(
     r"%(?!%)(?:(\d+)\$)?[-+0#]*\d*(?:\.\d+)?(?:ll|l|hh|h|z|t|j|q|L)?[@dDiuUxXoOfFeEgGaAcCsSp]"
 )
 INTEGER_CONVERSIONS = set("dDiuUxXoO")
+NAMED_PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 
 # CLDR plural categories Xcode offers per language (cardinal numbers).
 PLURAL_CATEGORIES: dict[str, list[str]] = {
@@ -138,8 +139,30 @@ def is_translatable(key: str, entry: dict) -> bool:
 # changed when Xcode later touches the file.
 
 
-def read_catalog(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
+def read_catalog(path: Path, kind: str = "xcstrings") -> dict:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if kind == "xcstrings":
+        return data
+    if kind != "json":
+        raise ValueError(f"unknown catalog kind {kind!r}")
+
+    # Use the same in-memory model for export, import and review states.
+    strings = {}
+    for key, entry in data.items():
+        en = entry["en"]
+        if not isinstance(en, str) or not en.strip():
+            raise ValueError(f"{key!r}: expected a non-empty English string")
+        translations = entry.get("translations", {})
+        if "en" in translations:
+            raise ValueError(f"{key!r}: use the English field for the source string")
+        for lang, unit in translations.items():
+            if not isinstance(unit, dict) or not isinstance(unit.get("value"), str):
+                raise ValueError(f"{key!r}: expected a translation object with a string value for {lang}")
+        units = {"en": {"value": en, "state": "translated"}, **translations}
+        strings[key] = {"localizations": {lang: {"stringUnit": unit} for lang, unit in units.items()}}
+        if "comment" in entry:
+            strings[key]["comment"] = entry["comment"]
+    return {"sourceLanguage": "en", "strings": strings}
 
 
 def _dump(value, indent: int) -> str:
@@ -161,6 +184,33 @@ def _dump(value, indent: int) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def write_catalog(path: Path, data: dict) -> None:
+def write_catalog(path: Path, data: dict, kind: str = "xcstrings") -> None:
+    if kind == "json":
+        entries = {}
+        for key, entry in data["strings"].items():
+            locs = entry["localizations"]
+            output = {"en": locs["en"]["stringUnit"]["value"]}
+            if "comment" in entry:
+                output["comment"] = entry["comment"]
+            translations = {lang: loc["stringUnit"] for lang, loc in sorted(locs.items()) if lang != "en"}
+            if translations:
+                output["translations"] = translations
+            entries[key] = output
+        path.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return
+    if kind != "xcstrings":
+        raise ValueError(f"unknown catalog kind {kind!r}")
     # No trailing newline: Xcode doesn't write one.
     path.write_text(_dump(data, 0), encoding="utf-8")
+
+
+def term_problems(value: str, en: str, terms: list[str], forbidden: list[str]) -> list[str]:
+    problems = []
+    for term in terms:
+        if re.search(rf"(?<!\w){re.escape(term)}(?!\w)", en) and term not in value:
+            problems.append(f"glossary term {term!r} must stay as written")
+    for term in forbidden:
+        # Latin product names can be adjacent to Japanese text without spaces.
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])", value, re.IGNORECASE):
+            problems.append(f"forbidden term {term!r}")
+    return problems

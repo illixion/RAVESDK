@@ -39,12 +39,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from l10n_common import (  # noqa: E402
     FORMAT_SPEC_RE,
     INTEGER_CONVERSIONS,
+    NAMED_PLACEHOLDER_RE,
     PLURAL_CATEGORIES,
     format_specs,
     load_app_config,
     load_glossary,
     load_languages,
     read_catalog,
+    source_text,
+    term_problems,
     write_catalog,
 )
 
@@ -55,10 +58,17 @@ def has_positional(text: str) -> bool:
     return any(m.group(1) for m in FORMAT_SPEC_RE.finditer(text))
 
 
-def check_value(value, en: str, lang: str, terms: list[str], forbidden: list[str], category: str | None) -> list[str]:
+def check_value(value, en: str, lang: str, terms: list[str], forbidden: list[str],
+                category: str | None, kind: str = "xcstrings") -> list[str]:
     problems: list[str] = []
     if not isinstance(value, str) or not value.strip():
         return ["empty translation"]
+    if kind == "json":
+        src = sorted(NAMED_PLACEHOLDER_RE.findall(en))
+        got = sorted(NAMED_PLACEHOLDER_RE.findall(value))
+        if got != src:
+            problems.append(f"named placeholders {got} != English {src}")
+        return problems + term_problems(value, en, terms, forbidden)
     src = format_specs(en)
     got = format_specs(value)
     if category == "one" and lang in ONE_MEANS_EXACTLY_ONE:
@@ -71,13 +81,7 @@ def check_value(value, en: str, lang: str, terms: list[str], forbidden: list[str
         problems.append(f"format specifiers {got} != English {src}")
     elif len(set(src)) > 1 and got != src and not has_positional(value):
         problems.append(f"specifiers reordered {got} without positional indices (%1$@, %2$lld)")
-    for term in terms:
-        if re.search(rf"(?<!\w){re.escape(term)}(?!\w)", en) and term not in value:
-            problems.append(f"glossary term {term!r} must stay as written")
-    for term in forbidden:
-        if re.search(rf"\b{re.escape(term)}\b", value, re.IGNORECASE):
-            problems.append(f"forbidden term {term!r}")
-    return problems
+    return problems + term_problems(value, en, terms, forbidden)
 
 
 def main() -> int:
@@ -100,6 +104,7 @@ def main() -> int:
     forbidden = glossary.get("forbiddenByApp", {}).get(config.get("app", "").lower(), [])
 
     catalogs: dict[str, dict] = {}
+    kinds = {cat["path"]: cat.get("kind", "xcstrings") for cat in config["catalogs"]}
     errors: list[str] = []
     warnings: list[str] = []
     written = accepted = 0
@@ -112,12 +117,20 @@ def main() -> int:
         categories = PLURAL_CATEGORIES[lang]
         for item in work["items"]:
             cat_path = item["catalog"]
+            if cat_path not in kinds:
+                errors.append(f"{cat_path}: catalog no longer configured")
+                continue
+            kind = kinds[cat_path]
             if cat_path not in catalogs:
-                catalogs[cat_path] = read_catalog(repo / cat_path)
+                catalogs[cat_path] = read_catalog(repo / cat_path, kind)
             entry = catalogs[cat_path]["strings"].get(item["key"])
             label = f"{lang} #{item['id']} {item['key'][:70]!r}"
             if entry is None:
                 errors.append(f"{label}: key no longer in {cat_path} (sync again and re-export)")
+                continue
+            if kind == "json" and (lang == source_lang or item["en"] != source_text(item["key"], entry)
+                                   or item.get("plural") or item.get("phrases")):
+                errors.append(f"{label}: invalid or outdated JSON work item (re-export)")
                 continue
             answer = answers.get(str(item["id"]))
             locs = entry.setdefault("localizations", {})
@@ -172,7 +185,7 @@ def main() -> int:
                 if not isinstance(answer, str):
                     errors.append(f"{label}: answer must be a string")
                     continue
-                problems = check_value(answer, en, lang, terms, forbidden, None)
+                problems = check_value(answer, en, lang, terms, forbidden, None, kind)
                 if problems:
                     errors.append(f"{label}: " + "; ".join(problems))
                     continue
@@ -183,7 +196,7 @@ def main() -> int:
 
     if not args.dry_run:
         for cat_path, data in catalogs.items():
-            write_catalog(repo / cat_path, data)
+            write_catalog(repo / cat_path, data, kinds[cat_path])
 
     for w in warnings:
         print(f"WARNING (length): {w}")
