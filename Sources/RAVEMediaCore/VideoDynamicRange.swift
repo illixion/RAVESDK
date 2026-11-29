@@ -1,7 +1,7 @@
 import Foundation
 
 /// What a player's picture is in dynamic range, named for a viewer: "HDR10",
-/// "Dolby Vision 8.1", "HLG", "SDR", or what was lost on the way ("SDR,
+/// "DV 8.1", "HLG", "SDR", or what was lost on the way ("SDR,
 /// tone-mapped from HDR10").
 ///
 /// Two witnesses, and the frames win. What the decoded frames are
@@ -11,10 +11,10 @@ import Foundation
 /// says what kind of HDR that is (HDR10+ and the Dolby Vision profile can't
 /// be read off a frame) and what a transcode threw away.
 public struct VideoDynamicRange: Equatable, Sendable {
-    /// "HDR10", "Dolby Vision 8.1", "SDR".
+    /// "HDR10", "DV 8.1", "SDR".
     public var label: String
     /// What the label leaves out, when something did not come through:
-    /// "tone-mapped from Dolby Vision 8.1", "Dolby Vision base layer only",
+    /// "tone-mapped from DV 8.1", "DV base layer only",
     /// "shown as SDR on this display".
     public var note: String?
     /// The picture is HDR as shown.
@@ -57,12 +57,12 @@ public struct VideoDynamicRange: Equatable, Sendable {
             case .dolbyVision:
                 // The RPU didn't arrive (a server remux that drops it) or
                 // isn't applied (the stereo players show the base layer).
-                result = VideoDynamicRange(label: base, note: "Dolby Vision base layer only",
+                result = VideoDynamicRange(label: base, note: "DV base layer only",
                                            isHDR: true, isReduced: true)
             case .hdr10Plus where frames.transfer == .pq:
                 result = VideoDynamicRange(label: "HDR10+", isHDR: true)
             default:
-                result = VideoDynamicRange(label: frames.hasDolbyVisionRPU ? "Dolby Vision" : base, isHDR: true)
+                result = VideoDynamicRange(label: frames.hasDolbyVisionRPU ? "DV" : base, isHDR: true)
             }
         }
         return result.shown(displaysHDR: displaysHDR)
@@ -122,8 +122,8 @@ public struct VideoSourceRange: Equatable, Sendable {
 
     public var isHDR: Bool { kind != .sdr }
 
-    /// "HDR10", "HDR10+", "HLG", "SDR", "Dolby Vision 8.1",
-    /// "Dolby Vision 5", "Dolby Vision".
+    /// "HDR10", "HDR10+", "HLG", "SDR", "DV 8.1",
+    /// "DV 5", "DV".
     public var label: String {
         switch kind {
         case .sdr: "SDR"
@@ -132,11 +132,11 @@ public struct VideoSourceRange: Equatable, Sendable {
         case .hlg: "HLG"
         case .dolbyVision(let profile?, let compatibility):
             if let compatibility, compatibility > 0, profile == 8 || profile == 10 {
-                "Dolby Vision \(profile).\(compatibility)"
+                "DV \(profile).\(compatibility)"
             } else {
-                "Dolby Vision \(profile)"
+                "DV \(profile)"
             }
-        case .dolbyVision(nil, _): "Dolby Vision"
+        case .dolbyVision(nil, _): "DV"
         }
     }
 

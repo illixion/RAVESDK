@@ -14,11 +14,11 @@ import Testing
         #expect(VideoSourceRange(jellyfinRangeType: "HDR10")?.label == "HDR10")
         #expect(VideoSourceRange(jellyfinRangeType: "HDR10Plus")?.label == "HDR10+")
         #expect(VideoSourceRange(jellyfinRangeType: "HLG")?.label == "HLG")
-        #expect(VideoSourceRange(jellyfinRangeType: "DOVIWithHDR10", dolbyVisionProfile: 8)?.label == "Dolby Vision 8.1")
-        #expect(VideoSourceRange(jellyfinRangeType: "DOVIWithHLG", dolbyVisionProfile: 8)?.label == "Dolby Vision 8.4")
-        #expect(VideoSourceRange(jellyfinRangeType: "DOVI", dolbyVisionProfile: 5, dolbyVisionCompatibility: 0)?.label == "Dolby Vision 5")
-        #expect(VideoSourceRange(jellyfinRangeType: "DOVIWithEL", dolbyVisionProfile: 7, dolbyVisionCompatibility: 6)?.label == "Dolby Vision 7")
-        #expect(VideoSourceRange(jellyfinRangeType: "DOVI")?.label == "Dolby Vision")
+        #expect(VideoSourceRange(jellyfinRangeType: "DOVIWithHDR10", dolbyVisionProfile: 8)?.label == "DV 8.1")
+        #expect(VideoSourceRange(jellyfinRangeType: "DOVIWithHLG", dolbyVisionProfile: 8)?.label == "DV 8.4")
+        #expect(VideoSourceRange(jellyfinRangeType: "DOVI", dolbyVisionProfile: 5, dolbyVisionCompatibility: 0)?.label == "DV 5")
+        #expect(VideoSourceRange(jellyfinRangeType: "DOVIWithEL", dolbyVisionProfile: 7, dolbyVisionCompatibility: 6)?.label == "DV 7")
+        #expect(VideoSourceRange(jellyfinRangeType: "DOVI")?.label == "DV")
         #expect(VideoSourceRange(jellyfinRangeType: "Unknown") == nil)
         #expect(VideoSourceRange(jellyfinRangeType: nil) == nil)
     }
@@ -27,7 +27,7 @@ import Testing
         let hdr10 = VideoSourceRange(kind: .hdr10)
         #expect(describe(.init(transfer: .pq), hdr10) == .init(label: "HDR10", isHDR: true))
         #expect(describe(.init(transfer: .hlg), nil) == .init(label: "HLG", isHDR: true))
-        #expect(describe(.init(transfer: .pq, hasDolbyVisionRPU: true), nil)?.label == "Dolby Vision")
+        #expect(describe(.init(transfer: .pq, hasDolbyVisionRPU: true), nil)?.label == "DV")
         #expect(describe(.init(transfer: .sdr), nil) == .init(label: "SDR", isHDR: false))
         #expect(describe(.init(transfer: .pq), VideoSourceRange(kind: .hdr10Plus))?.label == "HDR10+")
     }
@@ -37,15 +37,15 @@ import Testing
         let dv = VideoSourceRange(kind: .dolbyVision(profile: 8, compatibility: 1))
         let lost = describe(.init(transfer: .sdr), dv)
         #expect(lost?.label == "SDR")
-        #expect(lost?.note == "tone-mapped from Dolby Vision 8.1")
+        #expect(lost?.note == "tone-mapped from DV 8.1")
         #expect(lost?.isReduced == true)
         // The stereo players show 8.1's HDR10 base, RPU unapplied.
         let base = describe(.init(transfer: .pq), dv)
         #expect(base?.label == "HDR10")
-        #expect(base?.note == "Dolby Vision base layer only")
+        #expect(base?.note == "DV base layer only")
         #expect(base?.isReduced == true)
         // With its RPU, it is what the source says.
-        #expect(describe(.init(transfer: .pq, hasDolbyVisionRPU: true), dv) == .init(label: "Dolby Vision 8.1", isHDR: true))
+        #expect(describe(.init(transfer: .pq, hasDolbyVisionRPU: true), dv) == .init(label: "DV 8.1", isHDR: true))
     }
 
     @Test func anSDRDisplayTonemaps() {
