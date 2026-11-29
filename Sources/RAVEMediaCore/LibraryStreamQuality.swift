@@ -206,6 +206,17 @@ public enum LibraryStreamQuality: String, CaseIterable, Codable, Sendable {
 /// player.
 public struct StreamStallMonitor {
     public static let startupTimeout: TimeInterval = 12
+    /// A server's transcode has to start its encoder before it has a first
+    /// segment: a 4K HDR title tone-mapped in software took ~75 s on a Mac
+    /// mini, so a stream the server converts gets this long, not 12 s. A
+    /// step to a lower level never made the encoder quicker, only stacked
+    /// another one on the server.
+    public static let transcodeStartupTimeout: TimeInterval = 90
+
+    /// How long a stream with no picture is given, by what plays.
+    public static func startupTimeout(transcoding: Bool) -> TimeInterval {
+        transcoding ? transcodeStartupTimeout : startupTimeout
+    }
     public static let longStall: TimeInterval = 6
     public static let stallBudget: TimeInterval = 10
     public static let window: TimeInterval = 90
