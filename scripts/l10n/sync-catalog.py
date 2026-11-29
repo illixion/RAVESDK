@@ -66,12 +66,35 @@ def run_build(repo: Path, sync: dict, destination: str, derived: Path, log: Path
     return True
 
 
-def stringsdata_for(derived: Path, targets: list[str]) -> list[Path]:
+SDK_DIRS = {
+    "iOS": "iphoneos", "iOS Simulator": "iphonesimulator",
+    "visionOS": "xros", "visionOS Simulator": "xrsimulator",
+    "tvOS": "appletvos", "tvOS Simulator": "appletvsimulator",
+    "watchOS": "watchos", "watchOS Simulator": "watchsimulator",
+    "macOS": "", "macOS,variant=Mac Catalyst": "maccatalyst",
+}
+
+
+def product_dirs(configuration: str, destinations: list[str]) -> list[str]:
+    """The `<Config>-<sdk>` folder names the destinations build into. Only these are read,
+    so a Debug or simulator build someone else left in build/dd-l10n can't add strings."""
+    dirs = []
+    for dest in destinations:
+        platform = dest.split("platform=", 1)[1].split(",name=")[0] if "platform=" in dest else ""
+        sdk = SDK_DIRS.get(platform)
+        if sdk is None:
+            return [f"{configuration}*"]
+        dirs.append(f"{configuration}-{sdk}" if sdk else configuration)
+    return dirs
+
+
+def stringsdata_for(derived: Path, targets: list[str], dirs: list[str]) -> list[Path]:
     root = derived / "Build" / "Intermediates.noindex"
     found: list[Path] = []
     for target in targets:
-        # <Project>.build/<Config>-<sdk>/<Target>.build/Objects-normal/<arch>/*.stringsdata
-        found.extend(sorted(root.glob(f"*.build/*/{target}.build/Objects-normal/*/*.stringsdata")))
+        for d in dirs:
+            # <Project>.build/<Config>-<sdk>/<Target>.build/Objects-normal/<arch>/*.stringsdata
+            found.extend(sorted(root.glob(f"*.build/{d}/{target}.build/Objects-normal/*/*.stringsdata")))
     return found
 
 
@@ -105,7 +128,10 @@ def main() -> int:
         if not cat.get("sync", True):
             continue
         path = repo / cat["path"]
-        files = stringsdata_for(derived, cat["targets"])
+        files = stringsdata_for(
+            derived, cat["targets"],
+            product_dirs(sync.get("configuration", "Release"), args.destination or sync["destinations"]),
+        )
         if not files:
             print(f"sync-catalog: no .stringsdata for {cat['targets']} under {derived}", file=sys.stderr)
             status = 1
