@@ -139,6 +139,8 @@ public struct RAVEPlayerControls<Accessories: View>: View {
     private let pinned: AnyView?
     /// Under the volume slider in its popover (a host's sound option).
     private let volumeAccessory: AnyView?
+    /// Frames shown above the scrubber while it is dragged (`RAVEScrubPreviewLoader`).
+    private let scrubPreview: RAVEScrubPreviewLoader?
     /// What the volume popover shows, kept here rather than read from `state`:
     /// the popover's content is handed over once, as a value, and in an
     /// immersive host it is drawn in another attachment that nothing redraws
@@ -172,6 +174,7 @@ public struct RAVEPlayerControls<Accessories: View>: View {
                 navigation: RAVEPlayerNavigation? = nil,
                 pinned: AnyView? = nil,
                 volumeAccessory: AnyView? = nil,
+                scrubPreview: RAVEScrubPreviewLoader? = nil,
                 @ViewBuilder accessories: () -> Accessories) {
         self.state = state
         self.clock = clock
@@ -188,6 +191,7 @@ public struct RAVEPlayerControls<Accessories: View>: View {
         self.accessories = accessories()
         self.pinned = pinned
         self.volumeAccessory = volumeAccessory
+        self.scrubPreview = scrubPreview
     }
 
     public var body: some View {
@@ -204,6 +208,7 @@ public struct RAVEPlayerControls<Accessories: View>: View {
             RoundedRectangle(cornerRadius: layout == .strip ? 24 : 20).fill(.regularMaterial)
             #endif
         }
+        .environment(\.raveScrubPreview, scrubPreview)
         .onChange(of: showsMore || showsVolume) { _, shown in onMenuChanged(shown) }
         .onChange(of: state.volume, initial: true) { _, volume in
             if !volumeModel.isDragging { volumeModel.volume = volume ?? 1 }
@@ -767,6 +772,7 @@ private struct PlayerTimelineContent: View, Equatable {
                 )
                 .background { if state.isSeekable { marks(state) } }
                 .overlay { if state.isSeekable { markedRangeTrack(state) } }
+                .scrubPreview(seconds: isScrubbing ? scrubSeconds : nil, duration: state.duration)
                 #elseif !os(tvOS)
                 Slider(value: Binding(
                     get: { position },
@@ -783,6 +789,7 @@ private struct PlayerTimelineContent: View, Equatable {
                 .disabled(!state.isSeekable)
                 .accessibilityLabel("Playback position")
                 .background { if state.isSeekable { marks(state) } }
+                .scrubPreview(seconds: isScrubbing ? scrubSeconds : nil, duration: state.duration)
                 #else
                 ProgressView(value: position, total: state.isSeekable ? state.duration : 1)
                     .accessibilityLabel("Playback position")
