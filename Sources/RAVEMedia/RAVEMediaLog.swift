@@ -21,14 +21,46 @@ import VergenceApple
 public enum RAVEMediaLog {
     private static let subsystem = VergenceLog.subsystem
 
-    // Vergence emits from the real-time depth-inference queue. Keep OS logging
-    // off that stack: a Vision Pro crash showed the queue's 512 KB stack
-    // reaching its guard while os_log was formatting a routed depth event.
-    // Bound pending work so a noisy producer cannot turn logging into an
-    // unbounded queue or retain an arbitrary number of frame diagnostics.
+    // Vergence emits from real-time queues with a small stack. Keep both log
+    // formatting and per-event work submission off that stack. In particular,
+    // DispatchQueue.async itself exhausted the stereo-pump stack in a field
+    // crash, so the producer only appends to this preallocated bounded ring and
+    // signals a source that was set up before playback.
     private static let routingQueue = DispatchQueue(label: "com.rave.media-log-routing")
-    private static let routingSlots = DispatchSemaphore(value: 64)
     private static let routingThreadKey = "RAVEMediaLog.isRoutingVergenceEvent"
+
+    private final class RoutedEventQueue: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [VergenceLogEvent?]
+        private var readIndex = 0
+        private var writeIndex = 0
+        private var count = 0
+
+        init(capacity: Int) {
+            storage = Array(repeating: nil, count: capacity)
+        }
+
+        func enqueue(_ event: VergenceLogEvent) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard count < storage.count else { return false }
+            storage[writeIndex] = event
+            writeIndex = (writeIndex + 1) % storage.count
+            count += 1
+            return true
+        }
+
+        func dequeue() -> VergenceLogEvent? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard count > 0 else { return nil }
+            let event = storage[readIndex]
+            storage[readIndex] = nil
+            readIndex = (readIndex + 1) % storage.count
+            count -= 1
+            return event
+        }
+    }
 
     /// The live player: engage decisions, playback fit.
     public static let pipeline = DebugLogger(subsystem: subsystem, category: "Pseudo3D")
@@ -62,27 +94,15 @@ public enum RAVEMediaLog {
             VergenceLog.cache.category: DebugLogger(subsystem: subsystem, category: VergenceLog.cache.category),
             VergenceLog.pipeline.category: pipeline,
         ]
-        VergenceLog.sink = { event in
-            // DebugLogger writes to os_log. If that path ever feeds back into
-            // VergenceLog, drop the nested event instead of recursing until
-            // the producer's thread stack is exhausted.
-            guard Thread.current.threadDictionary[routingThreadKey] == nil else { return }
-            // The depth path can produce diagnostics continuously. Never make
-            // that real-time queue wait for the log writer or accumulate an
-            // unbounded backlog when the system logger is under pressure.
-            guard routingSlots.wait(timeout: .now()) == .success else { return }
-            routingQueue.async {
-                let threadDictionary = Thread.current.threadDictionary
-                guard threadDictionary[routingThreadKey] == nil else {
-                    routingSlots.signal()
-                    return
-                }
-                threadDictionary[routingThreadKey] = true
-                defer {
-                    threadDictionary.removeObject(forKey: routingThreadKey)
-                    routingSlots.signal()
-                }
+        let events = RoutedEventQueue(capacity: 64)
+        let wakeSource = DispatchSource.makeUserDataAddSource(queue: routingQueue)
+        wakeSource.setEventHandler {
+            let threadDictionary = Thread.current.threadDictionary
+            guard threadDictionary[routingThreadKey] == nil else { return }
+            threadDictionary[routingThreadKey] = true
+            defer { threadDictionary.removeObject(forKey: routingThreadKey) }
 
+            while let event = events.dequeue() {
                 let logger = loggers[event.category] ?? DebugLogger(subsystem: subsystem, category: event.category)
                 let message = debugMessage(event.message)
                 switch event.level {
@@ -93,6 +113,15 @@ public enum RAVEMediaLog {
                 case .fault: logger.fault(message)
                 }
             }
+        }
+        wakeSource.resume()
+
+        VergenceLog.sink = { event in
+            // If DebugLogger feeds back into VergenceLog on the routing queue,
+            // drop the nested event instead of recursing.
+            guard Thread.current.threadDictionary[routingThreadKey] == nil else { return }
+            guard events.enqueue(event) else { return }
+            wakeSource.add(data: 1)
         }
     }()
 
