@@ -106,7 +106,13 @@ public struct RAVESupportCard: View {
                 openURL(config.sponsorURL)
                 onDismiss?()
             } label: {
-                Label("Sponsor on GitHub", systemImage: "heart.fill")
+                Label {
+                Text("Sponsor on GitHub")
+            } icon: {
+                // White on the prominent button: the default tints the heart with the
+                // button's own accent colour, which made it vanish.
+                Image(systemName: "heart.fill").foregroundStyle(.white)
+            }
                     .font(.headline)
                     .frame(maxWidth: .infinity, minHeight: 34)
             }
@@ -187,7 +193,13 @@ public struct RAVESupportCard: View {
             openURL(config.sponsorURL)
             onDismiss?()
         } label: {
-            Label("Sponsor on GitHub", systemImage: "heart.fill")
+            Label {
+                Text("Sponsor on GitHub")
+            } icon: {
+                // White on the prominent button: the default tints the heart with the
+                // button's own accent colour, which made it vanish.
+                Image(systemName: "heart.fill").foregroundStyle(.white)
+            }
         }
         #endif
     }
