@@ -396,7 +396,7 @@ public final class FilmPlayer {
         let scene: AtmosScene?
         do {
             scene = try await client.audioScene(startSeconds: position)
-            audioStatus = scene == nil ? "No Atmos objects; picture only" : "Streaming"
+            audioStatus = scene == nil ? "No object audio; picture only" : "Streaming"
         } catch {
             scene = nil
             audioStatus = "Audio unavailable: \(error.localizedDescription)"
