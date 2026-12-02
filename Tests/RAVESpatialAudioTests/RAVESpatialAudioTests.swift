@@ -8,6 +8,7 @@ import Testing
         #expect(RAVESpeakerLayout(channelCount: 2) == .stereo)
         #expect(RAVESpeakerLayout(channelCount: 6) == .surround51)
         #expect(RAVESpeakerLayout(channelCount: 8) == .surround71)
+        #expect(RAVESpeakerLayout(channelCount: 12) == .surround714)
         #expect(RAVESpeakerLayout(channelCount: 4) == nil)
         for layout in RAVESpeakerLayout.allCases {
             #expect(layout.speakers.map(\.channel) == Array(0 ..< layout.channelCount))
@@ -17,6 +18,9 @@ import Testing
     @Test func followsWaveChannelOrder() {
         #expect(RAVESpeakerLayout.surround51.speakers.map(\.label) == ["FL", "FR", "FC", "LFE", "BL", "BR"])
         #expect(RAVESpeakerLayout.surround71.speakers.map(\.label) == ["FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"])
+        #expect(RAVESpeakerLayout.surround714.speakers.map(\.label) == [
+            "FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR", "TFL", "TFR", "TBL", "TBR"
+        ])
         let lfe = RAVESpeakerLayout.surround71.speakers.filter(\.isLFE)
         #expect(lfe.map(\.channel) == [3])
         #expect(lfe.first?.position(distance: 2) == nil)
@@ -44,6 +48,16 @@ import Testing
         // 5.1's surrounds sit at ±110°, ahead of 7.1's backs.
         let surround = try #require(RAVESpeakerLayout.surround51.speakers[4].position(distance: 2))
         #expect(surround.z > 0 && surround.z < back.z)
+    }
+
+    @Test func places714HeightSpeakersAboveTheListenerPlane() throws {
+        let speakers = RAVESpeakerLayout.surround714.speakers
+        for label in ["TFL", "TFR", "TBL", "TBR"] {
+            let position = try #require(speakers.first { $0.label == label }?.position(distance: 2))
+            #expect(position.y > 1 && abs(simd_length(position) - 2) < 1e-5)
+        }
+        let lfe = try #require(speakers.first { $0.isLFE })
+        #expect(lfe.position(distance: 2) == nil)
     }
 }
 
