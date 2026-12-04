@@ -278,7 +278,9 @@ let package = Package(
         .target(
             name: "RAVEBrowser",
             dependencies: ["RAVELLM", "RAVECamera", .product(name: "DebugTrace", package: "DebugTrace")],
-            resources: [.copy("Resources/Readability.js"), .copy("Resources/Readability-LICENSE.md")]
+            resources: [.copy("Resources/Readability.js"), .copy("Resources/Readability-LICENSE.md"),
+                        // Mozilla's Public Suffix List (MPL-2.0), for passkey relying-party checks.
+                        .copy("Resources/public_suffix_list.dat")]
         ),
         .testTarget(name: "RAVEBrowserTests", dependencies: ["RAVEBrowser", "RAVECamera"]),
         // Mac bench for RAVEBrowser's agent loop against a model on Ollama

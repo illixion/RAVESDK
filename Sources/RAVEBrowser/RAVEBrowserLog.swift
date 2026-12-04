@@ -30,6 +30,8 @@ public enum RAVEBrowserLog {
     public static let cameraProxy = DebugLogger(subsystem: subsystem, category: "cameraProxy")
     /// What page scripts report through `RAVEPageReports`.
     public static let page = DebugLogger(subsystem: subsystem, category: "page")
+    /// Built-in passkeys: ceremonies and their outcome (sites hashed, never accounts).
+    public static let passkeys = DebugLogger(subsystem: subsystem, category: "passkeys")
 }
 
 /// A value a page script reported that is safe to log `.public`: short, and
