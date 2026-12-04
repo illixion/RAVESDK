@@ -53,6 +53,7 @@ let package = Package(
         .library(name: "RAVEBrowser", targets: ["RAVEBrowser"]),
         .library(name: "RAVELLM", targets: ["RAVELLM"]),
         .library(name: "RAVEConsent", targets: ["RAVEConsent"]),
+        .library(name: "RAVEGitHub", targets: ["RAVEGitHub"]),
         .library(name: "RAVESupport", targets: ["RAVESupport"]),
         .library(name: "RAVELauncher", targets: ["RAVELauncher"]),
         .library(name: "RAVESearch", targets: ["RAVESearch"]),
@@ -257,6 +258,11 @@ let package = Package(
         .target(name: "RAVEConsent", dependencies: [.product(name: "DebugLog", package: "DebugTrace")],
                 resources: [.process("Localizable.xcstrings")]),
         .testTarget(name: "RAVEConsentTests", dependencies: ["RAVEConsent"]),
+        // GitHub's device-authorization flow, a Keychain slot for the token it mints, and the
+        // rule for where that token may follow a redirect. Longwave (a Copilot token) and
+        // Apparition (private release assets) share it.
+        .target(name: "RAVEGitHub", dependencies: [.product(name: "DebugLog", package: "DebugTrace")]),
+        .testTarget(name: "RAVEGitHubTests", dependencies: ["RAVEGitHub"]),
         // The "Hi, I'm Ixion" support card: a one-time welcome sheet and an inline card for
         // Settings that point at GitHub Sponsors. No dependencies, so any app links it. The
         // pose artwork lives once, in Sources/RAVESupport/Poses (see its README).

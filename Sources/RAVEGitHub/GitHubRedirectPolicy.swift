@@ -1,0 +1,32 @@
+import Foundation
+
+/// Where a GitHub access token may travel when a request is redirected.
+///
+/// A private release asset is fetched from `api.github.com/repos/…/releases/assets/<id>` with
+/// `Accept: application/octet-stream`, and the API answers with a 302 to a **signed** storage URL
+/// (`release-assets.githubusercontent.com`, formerly `objects.githubusercontent.com`, on S3).
+/// That URL carries its own authorization in the query string, and S3 refuses a request that
+/// brings a second one: an `Authorization` header that follows the redirect turns a working
+/// download into an HTTP 400. It is also a credential handed to a host that never asked for it.
+/// `URLSession` strips the header on some cross-origin redirects, but nothing here should depend
+/// on that, and a test can pin this.
+public enum GitHubRedirectPolicy {
+    /// The hosts that may receive the token: GitHub's own API and web hosts, over https.
+    public static let tokenHosts: Set<String> = ["api.github.com", "github.com"]
+
+    public static func mayReceiveToken(_ url: URL?) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https",
+            let host = url.host()?.lowercased()
+        else { return false }
+        return tokenHosts.contains(host)
+    }
+
+    /// `request`, as it may be sent to its own URL: unchanged when the destination may receive
+    /// the token, otherwise with `Authorization` removed.
+    public static func sanitized(_ request: URLRequest) -> URLRequest {
+        guard !mayReceiveToken(request.url) else { return request }
+        var copy = request
+        copy.setValue(nil, forHTTPHeaderField: "Authorization")
+        return copy
+    }
+}
