@@ -50,7 +50,43 @@ public struct RAVEPlatePhotoView: View {
     }
 
     static let cameraDistance: Float = 2
+    /// The virtual camera's distance on iPhone and iPad; none on visionOS.
+    static var viewDistance: Float {
+        #if os(iOS)
+        cameraDistance
+        #else
+        0
+        #endif
+    }
 
+    #if os(visionOS)
+    @Environment(\.physicalMetrics) private var metrics
+
+    /// Deepest the nearest content stands out of the window, in points (the viewer HUD puts its input
+    /// targets in front of this).
+    public nonisolated static let maxSpan: CGFloat = 64
+    public nonisolated static let inputTargetZ: CGFloat = maxSpan + 2
+
+    public var body: some View {
+        GeometryReader { geometry in
+            let size = geometry.size
+            RealityView { content in
+                content.add(root)
+            } update: { _ in
+                // The plates are built one unit high and `depthSpan` deep; fit the window, and give the
+                // relief the same share of the short side the mesh view uses (8%, 24...64 pt).
+                let height = Float(metrics.convert(size.height, to: .meters))
+                let spanPoints = min(max(min(size.width, size.height) * 0.08, 24), Self.maxSpan)
+                let spanMeters = Float(metrics.convert(spanPoints, to: .meters))
+                root.scale = SIMD3(height, height, spanMeters / depthSpan)
+                // Far content on the window's plane, near content out of it.
+                root.position.z = spanMeters / 2 + Float(metrics.convert(1, to: .meters))
+            }
+            .task(id: contentID) { await build() }
+        }
+        .allowsHitTesting(false)
+    }
+    #else
     public var body: some View {
         RealityView { content in
             #if os(iOS)
@@ -65,6 +101,7 @@ public struct RAVEPlatePhotoView: View {
         }
         .task(id: contentID) { await build() }
     }
+    #endif
 
     // MARK: Build
 
@@ -92,7 +129,7 @@ public struct RAVEPlatePhotoView: View {
             root.addChild(model)
             rig.plates.append(built)
         }
-        rig.apply(offset: .zero, reach: 0, distance: Self.cameraDistance, force: true)
+        rig.apply(offset: .zero, reach: 0, distance: Self.viewDistance, force: true)
         builtFor = contentID
         onReady()
     }
@@ -193,9 +230,11 @@ final class PlateRig {
             plate.mesh.withUnsafeMutableBytes(bufferIndex: 0) { raw in
                 let vertices = raw.bindMemory(to: Float.self)
                 for (i, p) in plate.base.enumerated() {
-                    let scale = (distance - p.z) / distance
-                    vertices[i * 5] = p.x * scale - c.x * p.z / distance
-                    vertices[i * 5 + 1] = p.y * scale - c.y * p.z / distance
+                    // No camera of ours (visionOS: the head is the camera): the plate stays as built.
+                    let scale = distance > 0 ? (distance - p.z) / distance : 1
+                    let shear = distance > 0 ? p.z / distance : 0
+                    vertices[i * 5] = p.x * scale - c.x * shear
+                    vertices[i * 5 + 1] = p.y * scale - c.y * shear
                 }
             }
         }
