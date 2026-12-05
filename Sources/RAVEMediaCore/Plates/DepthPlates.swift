@@ -82,6 +82,11 @@ public enum DepthPlateBuilder {
         /// How far below its upper bound a made-up pixel's surface sits (0…1 depth), so the covering plate wins
         /// the depth test cleanly instead of fighting it where the two are nearly level.
         public var hiddenGap: Float = 0.08
+        /// Pixels an intermediate plate may be at its narrowest before it counts as a rim: the soft ramp
+        /// between a near and a far surface falls through every plate's depth band, and each band's slice of
+        /// it would otherwise ride off on its own as a ghost outline when the viewpoint moves. Rim pixels
+        /// join the next nearer plate. 0 keeps every sliver.
+        public var rimWidth = 2
         public init() {}
     }
 
@@ -103,8 +108,31 @@ public enum DepthPlateBuilder {
         let w = depth.width, h = depth.height, n = w * h
         let t = options.thresholds
         var drawn: [[UInt8]] = [], fill: [[UInt8]] = [], source: [[UInt8]] = []
-        for k in 0...t.count {
+        // Which plate each pixel belongs to by depth, then the thin slivers of the middle plates moved up.
+        var bands: [[UInt8]] = (0...t.count).map { k in
             let lower = k == 0 ? -Float.infinity : t[k - 1]
+            let upper = k == t.count ? Float.infinity : t[k]
+            var band = [UInt8](repeating: 0, count: n)
+            for i in 0..<n where depth.values[i] >= lower && depth.values[i] < upper { band[i] = 1 }
+            return band
+        }
+        var rim = [UInt8](repeating: 0, count: n)
+        if options.rimWidth > 0, t.count >= 2 {
+            let r = Float(options.rimWidth)
+            for k in 1..<t.count {
+                // Opening: what survives erosion by r and regrowth by r is the plate's body.
+                let eroded = distanceToZero(of: bands[k], width: w, height: h, cap: r + 1)
+                var core = [UInt8](repeating: 0, count: n)
+                for i in 0..<n where bands[k][i] == 1 && eroded[i] > r { core[i] = 1 }
+                let grown = distanceToOne(of: core, width: w, height: h, cap: r + 1)
+                for i in 0..<n where bands[k][i] == 1 && grown[i] > r {
+                    bands[k][i] = 0
+                    bands[k + 1][i] = 1
+                    rim[i] = 1
+                }
+            }
+        }
+        for k in 0...t.count {
             let upper = k == t.count ? Float.infinity : t[k]
             // Pixels nearer than this plate's upper bound cover it.
             var covering = [UInt8](repeating: 0, count: n)
@@ -112,8 +140,7 @@ public enum DepthPlateBuilder {
             if k < t.count {
                 for i in 0..<n where depth.values[i] >= upper { covering[i] = 1; any = true }
             }
-            var seen = [UInt8](repeating: 0, count: n)
-            for i in 0..<n where depth.values[i] >= lower && depth.values[i] < upper { seen[i] = 1 }
+            var seen = bands[k]
             var made = [UInt8](repeating: 0, count: n)
             if any {
                 // Distance from each covering pixel to the nearest uncovered one.
@@ -130,12 +157,12 @@ public enum DepthPlateBuilder {
             // Colour for made-up pixels comes from everything farther than this plate that is
             // not under (or at the soft edge of) the cover: far-side content only.
             var src = [UInt8](repeating: 0, count: n)
-            for i in 0..<n where depth.values[i] < upper && made[i] == 0 {
+            for i in 0..<n where depth.values[i] < upper && made[i] == 0 && rim[i] == 0 {
                 src[i] = 1
             }
             var draw = [UInt8](repeating: 0, count: n)
             for i in 0..<n where seen[i] == 1 || made[i] == 1 { draw[i] = 1 }
-            if k == 0 { for i in 0..<n where depth.values[i] < upper { draw[i] = 1 } }
+            if k == 0 { for i in 0..<n where depth.values[i] < upper && rim[i] == 0 { draw[i] = 1 } }
             drawn.append(draw); fill.append(made); source.append(src)
         }
         return Plan(width: w, height: h, options: options, drawn: drawn, fill: fill, source: source)

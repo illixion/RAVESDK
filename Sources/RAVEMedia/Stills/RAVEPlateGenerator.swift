@@ -54,6 +54,7 @@ public enum RAVEPlateGenerator {
             var z = depthField(depth, width: w, height: h)
             soften(&z, width: w, height: h)
             var options = DepthPlateBuilder.Options()
+            options.rimWidth = max(8, max(w, h) / 96)
             options.reach = settings.depthSpan * sin(settings.maxAngle * .pi / 180) * Float(h)
             if compute != .classical, longSide > 640 {
                 let plan = DepthPlateBuilder.plan(depth: PlateDepth(width: w, height: h, values: z), options: options)

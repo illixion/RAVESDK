@@ -45,6 +45,32 @@ import Testing
     }
 }
 
+@Suite struct DepthPlateRimTests {
+    /// A soft ramp between a far and a near surface falls through every middle plate's band; those slivers
+    /// must not become plates of their own.
+    @Test func softRampLeavesNoSliversInTheMiddlePlates() async throws {
+        let w = 96, h = 32
+        var rgba = [UInt8](repeating: 255, count: w * h * 4)
+        var z = [Float](repeating: 0.1, count: w * h)
+        for y in 0..<h { for x in 0..<w {
+            let t = min(max(Float(x - 44) / 8, 0), 1)            // 8 px ramp from 0.1 to 0.9
+            z[y * w + x] = 0.1 + 0.8 * t
+            rgba[(y * w + x) * 4 + 1] = UInt8(t * 255)
+        } }
+        var o = DepthPlateBuilder.Options(); o.reach = 6; o.edgeMargin = 0
+        let plan = DepthPlateBuilder.plan(depth: PlateDepth(width: w, height: h, values: z), options: o)
+        for k in 1...3 {
+            let own = (0..<(w * h)).filter { plan.drawn[k][$0] == 1 && plan.fill[k][$0] == 0 }.count
+            #expect(own == 0, "plate \(k) kept \(own) rim pixels")
+        }
+        var keep = o; keep.rimWidth = 0; keep.edgeMargin = 0
+        let old = DepthPlateBuilder.plan(depth: PlateDepth(width: w, height: h, values: z), options: keep)
+        let slivers = (1...3).map { k in (0..<(w * h)).filter { old.drawn[k][$0] == 1 && old.fill[k][$0] == 0 }.count }.reduce(0, +)
+        #expect(slivers > 0)
+        _ = rgba
+    }
+}
+
 @Suite struct PlateCropPlannerTests {
     @Test func coversEveryMadeUpPixelWithFewWindows() {
         let w = 1024, h = 768
