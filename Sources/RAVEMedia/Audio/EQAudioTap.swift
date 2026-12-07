@@ -47,18 +47,22 @@ public nonisolated enum EQAttachResult: Equatable, Sendable {
 /// (through `clientInfo`) until its `finalize`.
 private nonisolated final class EQTapContext: @unchecked Sendable {
     let processor: EQProcessor
+    let compressor: StableAudioCompressor?
     /// The format `prepare` was given; `process` leaves audio it can't filter alone.
     var supported = false
     var interleaved = false
     var channels = 2
 
-    init(processor: EQProcessor) { self.processor = processor }
+    init(processor: EQProcessor, compressor: StableAudioCompressor?) {
+        self.processor = processor
+        self.compressor = compressor
+    }
 }
 
 public nonisolated enum EQAudioTap {
-    /// A tap that filters through `processor`, or nil when MediaToolbox refuses.
-    public static func makeTap(processor: EQProcessor) -> MTAudioProcessingTap? {
-        let context = EQTapContext(processor: processor)
+    /// A tap that filters through `processor` (and optional `compressor`), or nil when MediaToolbox refuses.
+    public static func makeTap(processor: EQProcessor, compressor: StableAudioCompressor? = nil) -> MTAudioProcessingTap? {
+        let context = EQTapContext(processor: processor, compressor: compressor)
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
             clientInfo: Unmanaged.passRetained(context).toOpaque(),
@@ -80,6 +84,7 @@ public nonisolated enum EQAudioTap {
                 context.channels = Int(description.mChannelsPerFrame)
                 if float {
                     context.processor.configure(sampleRate: description.mSampleRate, channelCount: context.channels)
+                    context.compressor?.configure(sampleRate: description.mSampleRate, channelCount: context.channels)
                 }
             },
             unprepare: { _ in },
@@ -96,10 +101,25 @@ public nonisolated enum EQAudioTap {
                     for channel in 0 ..< channels {
                         context.processor.process(channel: channel, samples: data + channel, count: count, stride: channels)
                     }
+                    context.compressor?.processInterleaved(data, channels: channels, frames: count)
                 } else {
                     for (channel, buffer) in buffers.enumerated() {
                         guard let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
                         context.processor.process(channel: channel, samples: data, count: count)
+                    }
+                    if let compressor = context.compressor {
+                        withUnsafeTemporaryAllocation(of: UnsafeMutablePointer<Float>.self, capacity: buffers.count) { ptrs in
+                            var valid = 0
+                            for buffer in buffers {
+                                if let data = buffer.mData?.assumingMemoryBound(to: Float.self) {
+                                    ptrs[valid] = data
+                                    valid += 1
+                                }
+                            }
+                            if valid > 0 {
+                                compressor.processPlanar(UnsafeBufferPointer(start: ptrs.baseAddress, count: valid), frames: count)
+                            }
+                        }
                     }
                 }
             }

@@ -200,6 +200,13 @@ public final class AtmosObjectAudio: @unchecked Sendable {
     /// Peak |sample| per channel since the UI last read it.
     let peak: UnsafeMutablePointer<Float>
 
+    /// Real-time Stable Audio dynamics across all object channels.
+    public let stableAudioEnabled = Atomic<Bool>(false)
+    private let stableTargetGain = Atomic<UInt32>(Float(1).bitPattern)
+    private let stableEnvelopeDB = Atomic<UInt32>(Float(-60).bitPattern)
+    private let renderRMS: UnsafeMutablePointer<Float>
+    private let currentStableGain: UnsafeMutablePointer<Float>
+
     /// Slots for `scene` within `budgetBytes` of samples: six for a typical
     /// scene (a dozen elements, 10 s segments: 11.5 MB a slot), down to three
     /// when a slot is large, as one with a hundred or more channels is
@@ -230,6 +237,10 @@ public final class AtmosObjectAudio: @unchecked Sendable {
         currentGain.initialize(repeating: 1, count: channelCount)
         peak = .allocate(capacity: channelCount)
         peak.initialize(repeating: 0, count: channelCount)
+        renderRMS = .allocate(capacity: channelCount)
+        renderRMS.initialize(repeating: 0, count: channelCount)
+        currentStableGain = .allocate(capacity: channelCount)
+        currentStableGain.initialize(repeating: 1, count: channelCount)
         // Drift that forces a re-anchor: 50 ms, well past buffer-to-buffer
         // jitter, well inside what reads as out of sync.
         alignment = RAVEHostClockAligner(channelCount: channelCount, sampleRate: sampleRate, reanchorSeconds: 0.05)
@@ -241,6 +252,8 @@ public final class AtmosObjectAudio: @unchecked Sendable {
         targetGain.deallocate()
         currentGain.deallocate()
         peak.deallocate()
+        renderRMS.deallocate()
+        currentStableGain.deallocate()
     }
 
     /// Plays scene frame `frame` at host time `anchorHostTime` (mach ticks);
@@ -442,6 +455,66 @@ public final class AtmosObjectAudio: @unchecked Sendable {
         }
         currentGain[ch] = to
         equalizer.process(channel: ch, samples: out, count: n)
+
+        // Update this channel's RMS for linked Stable Audio dynamics, and apply the shared gain.
+        var sumSq: Float = 0
+        for i in 0 ..< n {
+            let s = out[i]
+            sumSq += s * s
+        }
+        renderRMS[ch] = sqrt(sumSq / Float(max(n, 1)))
+        let stableOn = stableAudioEnabled.load(ordering: .relaxed)
+        if ch == 0 {
+            if stableOn {
+                var mixSq: Float = 0
+                for c in 0 ..< channelCount {
+                    let r = renderRMS[c]
+                    mixSq += r * r
+                }
+                let rmsDB = 10 * log10(max(mixSq, 1e-12))
+                let blockSeconds = Float(max(n, 1)) / Float(max(sampleRate, 8000))
+                let prevEnv = Float(bitPattern: stableEnvelopeDB.load(ordering: .relaxed))
+                let coeff = 1 - exp(-blockSeconds / (rmsDB > prevEnv ? 0.03 : 0.40))
+                let env = prevEnv + (rmsDB - prevEnv) * coeff
+                stableEnvelopeDB.store(env.bitPattern, ordering: .relaxed)
+                let targetDB: Float
+                if env <= -60 {
+                    targetDB = 0
+                } else if env <= -20 {
+                    let gate = min(1, max(0, (env + 60) / 10))
+                    targetDB = min(9, max(-15, -24 - env)) * gate
+                } else {
+                    targetDB = max(-15, -4 - (env + 20) * (2.0 / 3.0))
+                }
+                stableTargetGain.store(pow(10, targetDB / 20).bitPattern, ordering: .relaxed)
+            } else {
+                stableEnvelopeDB.store(Float(-60).bitPattern, ordering: .relaxed)
+                stableTargetGain.store(Float(1).bitPattern, ordering: .relaxed)
+            }
+        }
+        let targetStable = stableOn ? Float(bitPattern: stableTargetGain.load(ordering: .relaxed)) : 1
+        let startStable = currentStableGain[ch]
+        if stableOn || abs(startStable - 1) > 0.0001 || abs(targetStable - 1) > 0.0001 {
+            let stableStep = (targetStable - startStable) / Float(max(n, 1))
+            var sg = startStable
+            let knee: Float = 0.70795
+            let ceiling: Float = 0.89125
+            let range = ceiling - knee
+            for i in 0 ..< n {
+                sg += stableStep
+                let scaled = out[i] * sg
+                let ax = abs(scaled)
+                if ax > knee {
+                    let excess = ax - knee
+                    let limited = knee + range * (excess / (excess + range))
+                    out[i] = scaled >= 0 ? limited : -limited
+                } else {
+                    out[i] = scaled
+                }
+            }
+            currentStableGain[ch] = targetStable
+        }
+
         // Mono generator, but copy into any further buffers the node asked for.
         for extra in buffers.dropFirst() {
             guard let dst = extra.mData else { continue }

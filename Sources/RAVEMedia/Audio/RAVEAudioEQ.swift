@@ -44,11 +44,24 @@ public final class RAVEAudioEQ {
         }
     }
 
+    /// Whether real-time Stable Audio levelling/compression is active for players
+    /// that do not already play a pre-levelled `(Stable)` rendition.
+    public var stableAudioEnabled: Bool = false {
+        didSet {
+            guard stableAudioEnabled != oldValue else { return }
+            pushStableAudioToCompressors()
+            updateStreams()
+        }
+    }
+
     /// Saved curves (the editor reads and writes `EQPreset`'s own store; this mirrors it for menus).
     public private(set) var customPresets: [EQPreset]
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let processors = NSHashTable<EQProcessor>.weakObjects()
+    @ObservationIgnored private let compressors = NSHashTable<StableAudioCompressor>.weakObjects()
+    @ObservationIgnored private let itemCompressors = NSMapTable<AVPlayerItem, NSHashTable<StableAudioCompressor>>.weakToStrongObjects()
+    @ObservationIgnored private let itemStableBypasses = NSMapTable<AVPlayerItem, NSNumber>.weakToStrongObjects()
     @ObservationIgnored private let saveDelay: Duration
     /// Reads an HLS item's audio for the stream path; without one, HLS stays unequalised.
     @ObservationIgnored public var streamSource: EQStreamSource?
@@ -167,10 +180,25 @@ public final class RAVEAudioEQ {
     @discardableResult
     public func attach(to item: AVPlayerItem, player: AVPlayer? = nil,
                        onResult: (@MainActor (EQAttachResult) -> Void)? = nil) async -> EQAttachResult {
-        let (mix, result) = await audioMix(for: item.asset)
+        let (mix, result) = await buildAudioMix(for: item.asset, item: item)
         if let mix { item.audioMix = mix }
         guard result == .noAudioTrack, let player, let streamSource else { return result }
         return attachStream(to: item, player: player, source: streamSource, onResult: onResult)
+    }
+
+    /// Suppresses or enables the real-time `StableAudioCompressor` for `item` (used when `item`
+    /// is playing a pre-levelled `(Stable)` rendition from `MatroskaRemux`).
+    public func setStableAudioBypass(_ bypass: Bool, for item: AVPlayerItem) {
+        itemStableBypasses.setObject(NSNumber(value: bypass), forKey: item)
+        let active = stableAudioEnabled && !bypass
+        if let table = itemCompressors.object(forKey: item) {
+            for compressor in table.allObjects { compressor.setEnabled(active) }
+        }
+        streamPlayback(for: item)?.stableAudioBypassed = bypass
+    }
+
+    private func isStableAudioBypassed(for item: AVPlayerItem) -> Bool {
+        itemStableBypasses.object(forKey: item)?.boolValue ?? false
     }
 
     /// The stream path for `item` (`EQStreamPlayback`), whatever the item is.
@@ -178,7 +206,9 @@ public final class RAVEAudioEQ {
     func attachStream(to item: AVPlayerItem, player: AVPlayer, source: @escaping EQStreamSource,
                       onResult: (@MainActor (EQAttachResult) -> Void)? = nil) -> EQAttachResult {
         streams.removeAll { $0.item == nil || $0.player == nil || $0.item === item }
-        let playback = EQStreamPlayback(player: player, item: item, eq: self, source: source, onResult: onResult)
+        let playback = EQStreamPlayback(player: player, item: item, eq: self, source: source,
+                                        stableAudioBypassed: isStableAudioBypassed(for: item),
+                                        onResult: onResult)
         streams.append(playback)
         RAVEMediaLog.audioEQ.info("Equalising an HLS stream through its own audio path")
         return .streamed
@@ -190,6 +220,7 @@ public final class RAVEAudioEQ {
     }
 
     private func updateStreams() {
+        for stream in streams { stream.syncCompressorState() }
         streams.removeAll { !$0.update() }
     }
 
@@ -197,6 +228,10 @@ public final class RAVEAudioEQ {
     /// that reads audio itself (an `AVAssetReaderAudioMixOutput`, an export). Nil with the reason
     /// when the asset has no audio track a tap can reach.
     public func audioMix(for asset: AVAsset) async -> (mix: AVAudioMix?, result: EQAttachResult) {
+        await buildAudioMix(for: asset, item: nil)
+    }
+
+    private func buildAudioMix(for asset: AVAsset, item: AVPlayerItem?) async -> (mix: AVAudioMix?, result: EQAttachResult) {
         let tracks: [AVAssetTrack]
         do {
             tracks = try await asset.loadTracks(withMediaType: .audio)
@@ -205,10 +240,22 @@ public final class RAVEAudioEQ {
         }
         guard !tracks.isEmpty else { return (nil, .noAudioTrack) }
 
+        let bypassed = item.map { isStableAudioBypassed(for: $0) } ?? false
         var inputs: [AVAudioMixInputParameters] = []
         for track in tracks {
             let processor = makeProcessor()
-            guard let tap = EQAudioTap.makeTap(processor: processor) else { continue }
+            let compressor = StableAudioCompressor()
+            compressor.setEnabled(stableAudioEnabled && !bypassed)
+            compressors.add(compressor)
+            if let item {
+                let table = itemCompressors.object(forKey: item) ?? {
+                    let t = NSHashTable<StableAudioCompressor>.weakObjects()
+                    itemCompressors.setObject(t, forKey: item)
+                    return t
+                }()
+                table.add(compressor)
+            }
+            guard let tap = EQAudioTap.makeTap(processor: processor, compressor: compressor) else { continue }
             let parameters = AVMutableAudioMixInputParameters(track: track)
             parameters.audioTapProcessor = tap
             inputs.append(parameters)
@@ -222,6 +269,23 @@ public final class RAVEAudioEQ {
     private func pushToProcessors() {
         let settings = settings
         for processor in processors.allObjects { processor.update(settings) }
+    }
+
+    private func pushStableAudioToCompressors() {
+        var bypassedSet = Set<ObjectIdentifier>()
+        if let keys = itemStableBypasses.keyEnumerator().allObjects as? [AVPlayerItem] {
+            for item in keys where isStableAudioBypassed(for: item) {
+                if let table = itemCompressors.object(forKey: item) {
+                    for compressor in table.allObjects {
+                        bypassedSet.insert(ObjectIdentifier(compressor))
+                        compressor.setEnabled(false)
+                    }
+                }
+            }
+        }
+        for compressor in compressors.allObjects where !bypassedSet.contains(ObjectIdentifier(compressor)) {
+            compressor.setEnabled(stableAudioEnabled)
+        }
     }
 }
 

@@ -70,6 +70,17 @@ public final class EQStreamPlayback {
     public private(set) var failure: String?
 
     let engine: EQStreamEngine
+    let compressor: StableAudioCompressor
+    /// When true, the playing rendition is already pre-levelled (e.g. a
+    /// MatroskaRemux `(Stable)` track), so the real-time compressor stays
+    /// bypassed and the stream renderer doesn't wake up for Stable Audio alone.
+    var stableAudioBypassed = false {
+        didSet {
+            guard stableAudioBypassed != oldValue else { return }
+            syncCompressorState()
+            update()
+        }
+    }
     /// Every live one, whichever EQ made it, for `AVPlayer.listenerIsMuted`.
     static let live = NSHashTable<EQStreamPlayback>.weakObjects()
     private weak var eq: RAVEAudioEQ?
@@ -82,15 +93,20 @@ public final class EQStreamPlayback {
     private var poll: Task<Void, Never>?
 
     init(player: AVPlayer, item: AVPlayerItem, eq: RAVEAudioEQ, source: @escaping EQStreamSource,
+         stableAudioBypassed: Bool = false,
          onResult: (@MainActor (EQAttachResult) -> Void)?) {
         self.player = player
         self.item = item
         self.eq = eq
+        self.stableAudioBypassed = stableAudioBypassed
         self.onResult = onResult
         listeningMuted = player.isMuted
         let processor = eq.makeProcessor()
+        let compressor = StableAudioCompressor()
+        compressor.setEnabled(eq.stableAudioEnabled && !stableAudioBypassed)
+        self.compressor = compressor
         let itemBox = WeakItem(item)
-        engine = EQStreamEngine(processor: processor) { start in
+        engine = EQStreamEngine(processor: processor, compressor: compressor) { start in
             guard let item = await itemBox.item else { return nil }
             return try await source(item, start)
         }
@@ -150,8 +166,9 @@ public final class EQStreamPlayback {
         #else
         let airPlaying = player.isExternalPlaybackActive
         #endif
-        let wanted = failure == nil && eq.isActive && player.currentItem === item
-            && item.status == .readyToPlay && !airPlaying
+        syncCompressorState()
+        let wanted = failure == nil && (eq.isActive || (eq.stableAudioEnabled && !stableAudioBypassed))
+            && player.currentItem === item && item.status == .readyToPlay && !airPlaying
         if wanted, !engine.isRunning, let timebase = item.timebase {
             engine.start(timebase: timebase)
         } else if !wanted, engine.isRunning {
@@ -168,6 +185,11 @@ public final class EQStreamPlayback {
             #endif
         }
         return true
+    }
+
+    func syncCompressorState() {
+        guard let eq else { return }
+        compressor.setEnabled(eq.stableAudioEnabled && !stableAudioBypassed)
     }
 
     private func setSounding(_ sounding: Bool) {
@@ -227,6 +249,7 @@ nonisolated final class EQStreamEngine: @unchecked Sendable {
     let renderer = AVSampleBufferAudioRenderer()
     let synchronizer = AVSampleBufferRenderSynchronizer()
     private let processor: EQProcessor
+    private let compressor: StableAudioCompressor?
     private let makeReader: @Sendable (Double) async throws -> EQStreamReader?
     private let queue = DispatchQueue(label: "RAVEMedia.EQStream", qos: .userInteractive)
     private let hostClock = CMClockGetHostTimeClock()
@@ -260,8 +283,10 @@ nonisolated final class EQStreamEngine: @unchecked Sendable {
     private var sounding = false
     private var format: (rate: Double, channels: Int, description: CMAudioFormatDescription)?
 
-    init(processor: EQProcessor, makeReader: @escaping @Sendable (Double) async throws -> EQStreamReader?) {
+    init(processor: EQProcessor, compressor: StableAudioCompressor? = nil,
+         makeReader: @escaping @Sendable (Double) async throws -> EQStreamReader?) {
         self.processor = processor
+        self.compressor = compressor
         self.makeReader = makeReader
         synchronizer.addRenderer(renderer)
     }
@@ -462,11 +487,13 @@ nonisolated final class EQStreamEngine: @unchecked Sendable {
                     return
                 }
                 processor.configure(sampleRate: sampleRate, channelCount: Int(chunk.buffer.format.channelCount))
+                compressor?.configure(sampleRate: sampleRate, channelCount: Int(chunk.buffer.format.channelCount))
                 format = (sampleRate, Int(chunk.buffer.format.channelCount), description)
             }
             guard let format, let sample = Self.sampleBuffer(from: chunk.buffer, skipping: skip,
                                                               at: CMTime(value: start + Int64(skip), timescale: CMTimeScale(sampleRate)),
-                                                              description: format.description, processor: processor) else { continue }
+                                                              description: format.description, processor: processor,
+                                                              compressor: compressor) else { continue }
             renderer.enqueue(sample)
             nextFrame = start + Int64(frames)
             enqueuedEnd = Double(start + Int64(frames)) / sampleRate
@@ -500,7 +527,8 @@ nonisolated final class EQStreamEngine: @unchecked Sendable {
 
     /// `buffer` from frame `skip` on, interleaved and through the EQ, stamped `time`.
     static func sampleBuffer(from buffer: AVAudioPCMBuffer, skipping skip: Int, at time: CMTime,
-                             description: CMAudioFormatDescription, processor: EQProcessor) -> CMSampleBuffer? {
+                             description: CMAudioFormatDescription, processor: EQProcessor,
+                             compressor: StableAudioCompressor? = nil) -> CMSampleBuffer? {
         let channels = Int(buffer.format.channelCount)
         let frames = Int(buffer.frameLength) - skip
         guard frames > 0, let source = buffer.floatChannelData else { return nil }
@@ -525,6 +553,7 @@ nonisolated final class EQStreamEngine: @unchecked Sendable {
         for c in 0 ..< channels {
             processor.process(channel: c, samples: out + c, count: frames, stride: channels)
         }
+        compressor?.processInterleaved(out, channels: channels, frames: frames)
         var sample: CMSampleBuffer?
         guard CMAudioSampleBufferCreateReadyWithPacketDescriptions(
             allocator: nil, dataBuffer: block, formatDescription: description, sampleCount: frames,

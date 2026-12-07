@@ -71,6 +71,13 @@ public final class FilmPlayer {
     private var mediaHeld = false
     @ObservationIgnored private var readinessTask: Task<Void, Never>?
 
+    /// Real-time Stable Audio dynamics on the object-audio mix.
+    public var stableAudioEnabled: Bool = false {
+        didSet {
+            audio?.stableAudioEnabled.store(stableAudioEnabled, ordering: .relaxed)
+        }
+    }
+
     public func setAnalysisBuffering(_ held: Bool) {
         captionsHeld = held
         applyReadinessHold()
@@ -341,6 +348,7 @@ public final class FilmPlayer {
         streamer.focus(on: frame(for: seconds, in: scene))
         self.scene = scene
         self.audio = audio
+        audio.stableAudioEnabled.store(stableAudioEnabled, ordering: .relaxed)
         audioEQ?.follow(audio.equalizer)
         roomReverb = FilmRoomReverb(audio: audio, elements: scene.elements)
         self.streamer = streamer
