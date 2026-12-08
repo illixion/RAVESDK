@@ -219,14 +219,16 @@ public struct RAVEPlatePhotoView: View {
     }
     #endif
 
-    /// Straight-alpha RGBA of the plate as an image.
+    /// Premultiplied-alpha RGBA of the plate as an image. `RAVEPlateGenerator` premultiplies RGB by
+    /// alpha (`RGB * A / 255`) so RealityKit's `UnlitMaterial` shader un-premultiplies `(t * RGB) / t`
+    /// back to exact `RGB` along the `opacityThreshold = 0.5` cutout edge with zero dark or bright halo.
     static func texture(plate: DepthPlate, width: Int, height: Int) -> CGImage? {
         let data = Data(plate.rgba)
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         return CGImage(
             width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
             space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
             provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 

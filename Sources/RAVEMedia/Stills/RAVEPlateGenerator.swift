@@ -16,8 +16,15 @@ import VergenceApple
 
 public enum RAVEPlateGenerator {
     public struct Settings: Sendable {
-        /// Long side of the working picture.
+        /// Long side of the working picture used for plate planning and background fill.
         public var workingLongSide = 1024
+        /// Long side of the final plate textures. Seen pixels are composited from the source image
+        /// at this resolution while hidden/filled regions are upsampled from `workingLongSide`.
+        #if os(visionOS)
+        public var outputLongSide = 2048
+        #else
+        public var outputLongSide = 1600
+        #endif
         /// Depth span as a share of the picture's height (how far the nearest content stands out).
         public var depthSpan: Float = 0.2
         /// Largest viewing angle the fill has to cover, in degrees.
@@ -56,23 +63,26 @@ public enum RAVEPlateGenerator {
             var options = DepthPlateBuilder.Options()
             options.rimWidth = max(8, max(w, h) / 96)
             options.reach = settings.depthSpan * sin(settings.maxAngle * .pi / 180) * Float(h)
+            let field = PlateDepth(width: w, height: h, values: z)
+            let plan = DepthPlateBuilder.plan(depth: field, options: options)
             if compute != .classical, longSide > 640 {
-                let plan = DepthPlateBuilder.plan(depth: PlateDepth(width: w, height: h, values: z), options: options)
                 let windows = plan.fill.map { PlateCropPlanner.windows(fill: $0, width: w, height: h).count }.reduce(0, +)
                 if windows > settings.maxWindows { longSide = Int(Float(longSide) * 0.8); continue }
             }
-            let field = PlateDepth(width: w, height: h, values: z)
             let filler: PlateFiller = compute == .classical ? PushPullFiller() : CoreMLInpaintFiller(compute: compute)
+            var usedCompute = compute
+            let workingSet: DepthPlateSet
             do {
-                let set = try await DepthPlateBuilder.build(rgba: rgba, depth: field, options: options, filler: filler)
-                let seconds = Date().timeIntervalSince(start)
-                RAVEMediaLog.stills.info("Plates \(w, privacy: .public)x\(h, privacy: .public) with \(compute.rawValue, privacy: .public) fill in \(Int(seconds * 1000), privacy: .public) ms")
-                return Output(plates: set, compute: compute, seconds: seconds)
+                workingSet = try await DepthPlateBuilder.build(rgba: rgba, depth: field, options: options, filler: filler)
             } catch {
                 RAVEMediaLog.stills.warning("Learned fill failed, using the classical one: \(String(describing: error), privacy: .public)")
-                let set = try await DepthPlateBuilder.build(rgba: rgba, depth: field, options: options)
-                return Output(plates: set, compute: .classical, seconds: Date().timeIntervalSince(start))
+                usedCompute = .classical
+                workingSet = try await DepthPlateBuilder.build(rgba: rgba, depth: field, options: options)
             }
+            let finalSet = try compositeAndBleed(workingSet, plan: plan, source: image, outputLongSide: settings.outputLongSide)
+            let seconds = Date().timeIntervalSince(start)
+            RAVEMediaLog.stills.info("Plates \(w, privacy: .public)x\(h, privacy: .public) -> \(finalSet.width, privacy: .public)x\(finalSet.height, privacy: .public) with \(usedCompute.rawValue, privacy: .public) fill in \(Int(seconds * 1000), privacy: .public) ms")
+            return Output(plates: finalSet, compute: usedCompute, seconds: seconds)
         }
     }
 
@@ -120,5 +130,95 @@ public enum RAVEPlateGenerator {
             }
         }
         z = out
+    }
+
+    /// Composites crisp full-resolution source pixels onto each plate's seen region (keeping the
+    /// working-size inpainted fill for hidden regions) and bleeds foreground RGB outward into
+    /// transparent border texels so bilinear alpha-cutout filtering never produces dark outlines.
+    private static func compositeAndBleed(
+        _ set: DepthPlateSet, plan: DepthPlateBuilder.Plan, source: CGImage, outputLongSide: Int
+    ) throws -> DepthPlateSet {
+        let sw = set.width, sh = set.height
+        let targetSide = min(max(source.width, source.height), outputLongSide)
+        if targetSide <= max(sw, sh) {
+            var plates = set.plates
+            for k in plates.indices {
+                premultiplyAlpha(&plates[k].rgba)
+            }
+            return DepthPlateSet(width: sw, height: sh, plates: plates)
+        }
+        let (hiRGBA, ow, oh) = try resample(source, longSide: targetSide)
+        let scaleX = Float(sw - 1) / Float(max(ow - 1, 1))
+        let scaleY = Float(sh - 1) / Float(max(oh - 1, 1))
+        var outPlates: [DepthPlate] = []
+        outPlates.reserveCapacity(set.plates.count)
+        for (k, plate) in set.plates.enumerated() {
+            let fillMask = plan.fill[k]
+            var outRGBA = [UInt8](repeating: 0, count: ow * oh * 4)
+            var outDepth = [Float](repeating: 0, count: ow * oh)
+            plate.rgba.withUnsafeBufferPointer { srcRGBA in
+                plate.depth.withUnsafeBufferPointer { srcDepth in
+                    hiRGBA.withUnsafeBufferPointer { hi in
+                        fillMask.withUnsafeBufferPointer { fm in
+                            for oy in 0..<oh {
+                                let fy = Float(oy) * scaleY
+                                let y0 = Int(fy), y1 = min(y0 + 1, sh - 1), ty = fy - Float(y0)
+                                let wy = min(Int(fy + 0.5), sh - 1)
+                                for ox in 0..<ow {
+                                    let fx = Float(ox) * scaleX
+                                    let x0 = Int(fx), x1 = min(x0 + 1, sw - 1), tx = fx - Float(x0)
+                                    let wx = min(Int(fx + 0.5), sw - 1)
+                                    let i00 = y0 * sw + x0, i10 = y0 * sw + x1
+                                    let i01 = y1 * sw + x0, i11 = y1 * sw + x1
+                                    let w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty)
+                                    let w01 = (1 - tx) * ty, w11 = tx * ty
+                                    let oi = oy * ow + ox
+                                    let oi4 = oi * 4
+                                    outDepth[oi] = srcDepth[i00] * w00 + srcDepth[i10] * w10 + srcDepth[i01] * w01 + srcDepth[i11] * w11
+                                    let a = Float(srcRGBA[i00 * 4 + 3]) * w00 + Float(srcRGBA[i10 * 4 + 3]) * w10
+                                          + Float(srcRGBA[i01 * 4 + 3]) * w01 + Float(srcRGBA[i11 * 4 + 3]) * w11
+                                    outRGBA[oi4 + 3] = UInt8(min(max(a + 0.5, 0), 255))
+                                    if fm[wy * sw + wx] == 1 {
+                                        for c in 0..<3 {
+                                            let v = Float(srcRGBA[i00 * 4 + c]) * w00 + Float(srcRGBA[i10 * 4 + c]) * w10
+                                                  + Float(srcRGBA[i01 * 4 + c]) * w01 + Float(srcRGBA[i11 * 4 + c]) * w11
+                                            outRGBA[oi4 + c] = UInt8(min(max(v + 0.5, 0), 255))
+                                        }
+                                    } else {
+                                        outRGBA[oi4] = hi[oi4]
+                                        outRGBA[oi4 + 1] = hi[oi4 + 1]
+                                        outRGBA[oi4 + 2] = hi[oi4 + 2]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            premultiplyAlpha(&outRGBA)
+            outPlates.append(DepthPlate(
+                lower: plate.lower, upper: plate.upper,
+                rgba: outRGBA, depth: outDepth, filledPixels: plate.filledPixels
+            ))
+        }
+        return DepthPlateSet(width: ow, height: oh, plates: outPlates)
+    }
+
+    /// Premultiplies RGB by alpha (`RGB * A / 255`) so `CGImageAlphaInfo.premultipliedLast`
+    /// textures interpolate cleanly across `opacityThreshold = 0.5` without dark or bright halos:
+    /// `(t * RGB) / t == RGB` for every filtered edge texel.
+    private static func premultiplyAlpha(_ rgba: inout [UInt8]) {
+        var i = 0
+        while i < rgba.count {
+            let a = Int(rgba[i + 3])
+            if a == 0 {
+                rgba[i] = 0; rgba[i + 1] = 0; rgba[i + 2] = 0
+            } else if a < 255 {
+                rgba[i] = UInt8((Int(rgba[i]) * a + 127) / 255)
+                rgba[i + 1] = UInt8((Int(rgba[i + 1]) * a + 127) / 255)
+                rgba[i + 2] = UInt8((Int(rgba[i + 2]) * a + 127) / 255)
+            }
+            i += 4
+        }
     }
 }

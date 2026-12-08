@@ -59,6 +59,9 @@ public struct DepthPlate: Sendable {
     public var depth: [Float]
     /// How many pixels were made up rather than seen.
     public let filledPixels: Int
+    public init(lower: Float, upper: Float, rgba: [UInt8], depth: [Float], filledPixels: Int) {
+        self.lower = lower; self.upper = upper; self.rgba = rgba; self.depth = depth; self.filledPixels = filledPixels
+    }
 }
 
 public struct DepthPlateSet: Sendable {
@@ -66,6 +69,9 @@ public struct DepthPlateSet: Sendable {
     public let height: Int
     /// Back to front.
     public var plates: [DepthPlate]
+    public init(width: Int, height: Int, plates: [DepthPlate]) {
+        self.width = width; self.height = height; self.plates = plates
+    }
 }
 
 public enum DepthPlateBuilder {
