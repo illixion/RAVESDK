@@ -21,6 +21,7 @@ import DebugLog
 import RAVEMediaCore
 import RealityKit
 import SwiftUI
+import VergenceCore
 
 @available(iOS 18.0, visionOS 2.0, *)
 public struct RAVEPlatePhotoView: View {
@@ -31,21 +32,28 @@ public struct RAVEPlatePhotoView: View {
     /// Camera offset, −1…1; the camera sweeps up to `maxAngle` either way.
     var viewOffset: SIMD2<Double>
     var maxAngle: Float
+    var cornerRadius: CGFloat
     var onReady: () -> Void
 
     @State private var root = Entity()
     @State private var rig = PlateRig()
     @State private var builtFor: AnyHashable?
+    #if os(visionOS)
+    @State private var portalWorld = Entity()
+    @State private var portalPlane = ModelEntity()
+    #endif
 
     public init(
         plates: DepthPlateSet, contentID: AnyHashable, depthSpan: Float = 0.2,
-        viewOffset: SIMD2<Double> = .zero, maxAngle: Float = 25, onReady: @escaping () -> Void = {}
+        viewOffset: SIMD2<Double> = .zero, maxAngle: Float = 25, cornerRadius: CGFloat = 0,
+        onReady: @escaping () -> Void = {}
     ) {
         self.plates = plates
         self.contentID = contentID
         self.depthSpan = depthSpan
         self.viewOffset = viewOffset
         self.maxAngle = maxAngle
+        self.cornerRadius = cornerRadius
         self.onReady = onReady
     }
 
@@ -62,26 +70,72 @@ public struct RAVEPlatePhotoView: View {
     #if os(visionOS)
     @Environment(\.physicalMetrics) private var metrics
 
-    /// Deepest the nearest content stands out of the window, in points (zero here:
-    /// far content is recessed behind the window plane).
+    /// Deepest the nearest content stands out of the window, in points (zero: the portal plane sits
+    /// on the window surface and all plates recess behind it inside the portal world).
     public nonisolated static let maxSpan: CGFloat = 64
     public nonisolated static let inputTargetZ: CGFloat = 4
+    /// Small inset behind the portal plane so the nearest plate never z-fights with `z = 0`.
+    public nonisolated static let portalNearInset: Float = 0.002
+    /// Nominal viewing distance (meters) used to expand recessed plates so they fill the portal
+    /// frame without perspective shrinkage or black borders even at close viewing distances or
+    /// off-axis head angles.
+    public nonisolated static let portalPerspectiveDistance: Float = 1.15
+
+    /// Physical negative depth behind the window glass (meters), matched to `RAVEStereoPhotoView`'s
+    /// uncrossed stereo disparity (`Pseudo3DSettings.default.depthStrength` at 2 m viewing distance,
+    /// 64 mm IPD). A 2D visionOS window hard-clips normal RealityKit geometry at ~−10 cm, so plates
+    /// render inside a `PortalComponent` world where full negative depth is never clipped.
+    public nonisolated static func visionOSDepthSpan(widthMeters: Float) -> Float {
+        let clampedWidth = min(max(widthMeters, 0.2), 1.0)
+        let targetDisparity = Float(2.0 * Pseudo3DSettings.default.depthStrength) * clampedWidth
+        let nominalDistance: Float = 2.0
+        let ipd: Float = 0.064
+        return nominalDistance * targetDisparity / max(ipd - targetDisparity, 0.01)
+    }
 
     public var body: some View {
         GeometryReader { geometry in
             let size = geometry.size
             RealityView { content in
-                content.add(root)
+                portalWorld.components.set(WorldComponent())
+                if root.parent !== portalWorld {
+                    portalWorld.addChild(root)
+                }
+                portalPlane.components.set(PortalComponent(target: portalWorld))
+                portalPlane.isEnabled = (builtFor == contentID)
+                content.add(portalWorld)
+                content.add(portalPlane)
             } update: { _ in
-                // The plates are built one unit high and `depthSpan` deep; fit the window, and give the
-                // relief the same share of the short side the mesh view uses (8%, 24...64 pt).
-                let height = Float(metrics.convert(size.height, to: .meters))
-                let spanPoints = min(max(min(size.width, size.height) * 0.08, 24), Self.maxSpan)
-                let spanMeters = Float(metrics.convert(spanPoints, to: .meters))
-                root.scale = SIMD3(height, height, spanMeters / depthSpan)
-                // Nearest content on the window's plane (1 pt behind), far content recessed behind it
-                // so the plates never protrude forward over the ornaments.
-                root.position.z = -spanMeters / 2 - Float(metrics.convert(1, to: .meters))
+                let widthMeters = Float(metrics.convert(size.width, to: .meters))
+                let heightMeters = Float(metrics.convert(size.height, to: .meters))
+                guard widthMeters > 0.001, heightMeters > 0.001 else { return }
+                let cornerMeters = min(
+                    max(Float(metrics.convert(cornerRadius, to: .meters)), 0),
+                    min(widthMeters, heightMeters) * 0.5
+                )
+                let meshKey = SIMD3<Int>(
+                    Int((widthMeters * 10_000).rounded()),
+                    Int((heightMeters * 10_000).rounded()),
+                    Int((cornerMeters * 10_000).rounded())
+                )
+                if meshKey != rig.lastPortalMeshKey {
+                    rig.lastPortalMeshKey = meshKey
+                    let planeMesh = MeshResource.generatePlane(
+                        width: widthMeters, height: heightMeters, cornerRadius: cornerMeters
+                    )
+                    portalPlane.model = ModelComponent(mesh: planeMesh, materials: [PortalMaterial()])
+                }
+                let spanMeters = Self.visionOSDepthSpan(widthMeters: widthMeters)
+                rig.portalSpanMeters = spanMeters
+                root.scale = SIMD3(heightMeters, heightMeters, spanMeters / depthSpan)
+                // Nearest content sits `portalNearInset` behind the portal plane; far content recesses
+                // `spanMeters` behind it inside the portal world (zero back-clipping, zero ornament overlap).
+                root.position.z = -spanMeters / 2 - Self.portalNearInset
+                rig.applyPortalPerspective(
+                    spanMeters: spanMeters, depthSpan: depthSpan,
+                    nearInset: Self.portalNearInset, nominalDistance: Self.portalPerspectiveDistance
+                )
+                portalPlane.isEnabled = (builtFor == contentID)
             }
             .frame(depth: 0, alignment: .front)
             .task(id: contentID) { await build() }
@@ -110,10 +164,11 @@ public struct RAVEPlatePhotoView: View {
     @MainActor
     private func build() async {
         guard builtFor != contentID else { return }
-        root.children.removeAll()
-        rig.plates.removeAll()
         let aspect = Float(plates.width) / Float(plates.height)
+        var builtModels: [ModelEntity] = []
+        var builtRigPlates: [PlateRig.Built] = []
         for (index, plate) in plates.plates.enumerated() {
+            guard !Task.isCancelled else { return }
             guard let texture = Self.texture(plate: plate, width: plates.width, height: plates.height),
                   let resource = try? await TextureResource(image: texture, options: .init(semantic: .color, mipmapsMode: .allocateAndGenerateAll)),
                   let built = try? PlateRig.makePlate(plate: plate, width: plates.width, height: plates.height,
@@ -128,13 +183,41 @@ public struct RAVEPlatePhotoView: View {
             material.faceCulling = .none
             let model = ModelEntity(mesh: mesh, materials: [material])
             model.name = "plate\(index)"
-            root.addChild(model)
-            rig.plates.append(built)
+            builtModels.append(model)
+            builtRigPlates.append(built)
         }
+        guard !Task.isCancelled else { return }
+        root.children.removeAll()
+        rig.plates = builtRigPlates
+        for model in builtModels { root.addChild(model) }
+        #if os(visionOS)
+        rig.applyPortalPerspective(
+            spanMeters: rig.portalSpanMeters, depthSpan: depthSpan,
+            nearInset: Self.portalNearInset, nominalDistance: Self.portalPerspectiveDistance,
+            force: true
+        )
+        builtFor = contentID
+        portalPlane.isEnabled = true
+        Self.lastBuiltRoot = root
+        #else
         rig.apply(offset: .zero, reach: 0, distance: Self.viewDistance, force: true)
         builtFor = contentID
+        #endif
         onReady()
     }
+
+    #if os(visionOS)
+    @MainActor private static weak var lastBuiltRoot: Entity?
+    @MainActor public static func diagnosticState() -> [String] {
+        guard let root = lastBuiltRoot else { return ["no root"] }
+        var out = ["root pos=\(root.position) scale=\(root.scale) children=\(root.children.count)"]
+        for child in root.children {
+            let b = child.visualBounds(relativeTo: nil)
+            out.append("  \(child.name): pos=\(child.position) scale=\(child.scale) boundsMin=\(b.min) boundsMax=\(b.max)")
+        }
+        return out
+    }
+    #endif
 
     /// Straight-alpha RGBA of the plate as an image.
     static func texture(plate: DepthPlate, width: Int, height: Int) -> CGImage? {
@@ -173,6 +256,8 @@ final class PlateRig {
     }
     var plates: [Built] = []
     private var last = SIMD2<Double>(.nan, .nan)
+    var portalSpanMeters: Float = 0.5
+    var lastPortalMeshKey: SIMD3<Int> = .zero
 
     static func makePlate(plate: DepthPlate, width: Int, height: Int, widthMeters: Float, heightMeters: Float, span: Float) throws -> Built {
         let cols = min(width, 220), rows = max(2, min(height, Int(Float(cols) * Float(height) / Float(width))))
@@ -216,11 +301,36 @@ final class PlateRig {
             let out = raw.bindMemory(to: UInt32.self)
             for (i, index) in indices.enumerated() { out[i] = index }
         }
-        let half = max(widthMeters, heightMeters)
+        let half = max(widthMeters, heightMeters) * 2
         mesh.parts.replaceAll([LowLevelMesh.Part(
             indexCount: indices.count, topology: .triangle,
             bounds: BoundingBox(min: SIMD3(-half, -half, -half), max: SIMD3(half, half, half)))])
         return Built(mesh: mesh, base: base)
+    }
+
+    private var lastPortalSpan: Float = .nan
+
+    /// Expands recessed portal vertices outward in X/Y by `(D + |z_world|) / D` so plates deep
+    /// behind the window glass fill the portal frame 1:1 from the viewer's perspective without
+    /// shrinking or showing black borders.
+    func applyPortalPerspective(
+        spanMeters: Float, depthSpan: Float, nearInset: Float, nominalDistance: Float, force: Bool = false
+    ) {
+        guard force || abs(spanMeters - lastPortalSpan) > 1e-4 else { return }
+        lastPortalSpan = spanMeters
+        let zScale = spanMeters / max(depthSpan, 1e-5)
+        let rootPosZ = -spanMeters / 2 - nearInset
+        for plate in plates {
+            plate.mesh.withUnsafeMutableBytes(bufferIndex: 0) { raw in
+                let vertices = raw.bindMemory(to: Float.self)
+                for (i, p) in plate.base.enumerated() {
+                    let worldZ = p.z * zScale + rootPosZ
+                    let pScale = (nominalDistance - worldZ) / nominalDistance
+                    vertices[i * 5] = p.x * pScale
+                    vertices[i * 5 + 1] = p.y * pScale
+                }
+            }
+        }
     }
 
     /// `offset` is −1…1 each way; `reach` the eye's sideways travel at 1, in the picture's units.
