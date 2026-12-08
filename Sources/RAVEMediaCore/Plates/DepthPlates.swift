@@ -427,7 +427,9 @@ public enum DepthPlateBuilder {
             }
         }
 
-        // Re-check small components after expansion (none should be created, but guarantees invariant).
+        // Smooth the foreground silhouette contour (5×5 majority filter) so the cutout edge is a
+        // clean curve without low-res depth-map waves, then re-verify component area.
+        smoothMaskContour(&mask, active: peeled, width: w, height: h)
         removeSmallComponents(&mask, width: w, height: h, minArea: minArea)
         guard mask.contains(1) else { return nil }
 
@@ -463,10 +465,13 @@ public enum DepthPlateBuilder {
             interiorSeed[i] = 1
             anyInterior = true
         }
-        let depthSurface = propagateDepthOutward(
+        var depthSurface = propagateDepthOutward(
             z: z, seedMask: anyInterior ? interiorSeed : coreMask,
             width: w, height: h, maxSteps: r + options.edgeGrow + 12
         )
+        // Lightly smooth the propagated depth band outside `interiorSeed` so Manhattan BFS
+        // boundaries never introduce subtle depth waves along curved silhouettes.
+        smoothPropagatedDepth(&depthSurface, locked: interiorSeed, width: w, height: h)
         return PeeledLayerResult(mask: mask, cliffEdge: cliffEdge, coreMask: coreMask, depthSurface: depthSurface)
     }
 
@@ -556,6 +561,45 @@ public enum DepthPlateBuilder {
             }
         }
         return (outMin, outMax)
+    }
+
+    /// 5×5 majority filter on a binary mask to iron out jagged low-res depth-map staircase edges.
+    private static func smoothMaskContour(_ mask: inout [UInt8], active peeled: [UInt8], width w: Int, height h: Int) {
+        guard w >= 5, h >= 5 else { return }
+        var out = mask
+        for y in 2..<(h - 2) {
+            for x in 2..<(w - 2) {
+                let i = y * w + x
+                guard peeled[i] == 0 else { continue }
+                var sum = 0
+                for dy in -2...2 {
+                    let row = (y + dy) * w
+                    for dx in -2...2 {
+                        sum += Int(mask[row + x + dx])
+                    }
+                }
+                out[i] = sum >= 13 ? 1 : 0
+            }
+        }
+        mask = out
+    }
+
+    /// Two 3×3 smoothing passes on propagated (non-locked) depth values so silhouettes have smooth depth.
+    private static func smoothPropagatedDepth(_ z: inout [Float], locked: [UInt8], width w: Int, height h: Int) {
+        guard w >= 3, h >= 3 else { return }
+        var tmp = z
+        for _ in 0..<2 {
+            for y in 1..<(h - 1) {
+                let row = y * w
+                for x in 1..<(w - 1) {
+                    let i = row + x
+                    guard locked[i] == 0 else { continue }
+                    tmp[i] = (4 * z[i] + 2 * (z[i - 1] + z[i + 1] + z[i - w] + z[i + w])
+                              + z[i - w - 1] + z[i - w + 1] + z[i + w - 1] + z[i + w + 1]) / 16
+                }
+            }
+            z = tmp
+        }
     }
 
     private static func removeSmallComponents(_ mask: inout [UInt8], width w: Int, height h: Int, minArea: Int) {

@@ -74,15 +74,15 @@ public enum RAVEInpaintModel {
 
     public enum Compute: String, Sendable { case gpu, neuralEngine, classical }
 
-    /// GPU when the device is on power and has the memory (fastest: 0.15 s a crop); the Neural
-    /// Engine on battery once a warm-up has paid its compile; otherwise the classical fill.
+    /// GPU whenever the model is installed, Low Power Mode is off, and there is memory headroom
+    /// (Vision Pro: 1.5 s load, 0.15 s/crop, 391 MB peak). The Neural Engine path is never chosen
+    /// automatically because its Core ML ANE specialization takes 17–150+ s per load, peaks at
+    /// 0.9–1.3 GB, and contends with live video depth / frame interpolation on the ANE.
     @MainActor
     public static func chooseCompute(availableMemoryBytes: Int = RAVEMemoryProbe.availableBytes()) -> Compute {
         guard isInstalled else { return .classical }
         if ProcessInfo.processInfo.isLowPowerModeEnabled { return .classical }
-        if RAVEMemoryProbe.isOnExternalPower(), availableMemoryBytes > 1_500_000_000 { return .gpu }
-        if isNeuralEngineWarm, availableMemoryBytes > 2_200_000_000 { return .neuralEngine }
-        return availableMemoryBytes > 1_500_000_000 && RAVEMemoryProbe.batteryIsUnknown() ? .gpu : .classical
+        return availableMemoryBytes > 1_500_000_000 ? .gpu : .classical
     }
 
     // MARK: Neural Engine warm-up
@@ -91,24 +91,52 @@ public enum RAVEInpaintModel {
     private static var osBuild: String { ProcessInfo.processInfo.operatingSystemVersionString }
     public static var isNeuralEngineWarm: Bool { UserDefaults.standard.string(forKey: warmKey) == osBuild }
 
-    /// Loads the model for the Neural Engine once per OS build so the system's compile is cached; the
-    /// first time it takes minutes on a Mac. Call when the device is idle and on power.
-    public static func warmNeuralEngineIfNeeded() async {
-        // The compile peaks near 1.3 GB: only with plenty to spare.
-        guard isInstalled, !isNeuralEngineWarm, RAVEMemoryProbe.availableBytes() > 2_500_000_000 else { return }
-        let configuration = MLModelConfiguration()
-        configuration.computeUnits = .cpuAndNeuralEngine
-        let start = Date()
-        guard (try? await MLModel.load(contentsOf: compiledURL, configuration: configuration)) != nil else { return }
-        UserDefaults.standard.set(osBuild, forKey: warmKey)
-        RAVEMediaLog.stills.info("Inpaint model warmed for the Neural Engine in \(Int(Date().timeIntervalSince(start)), privacy: .public) s")
+    /// Retained for source compatibility; GPU is now used directly without ANE pre-compilation.
+    public static func warmNeuralEngineIfNeeded() async {}
+
+    private struct ModelBox: @unchecked Sendable {
+        let model: MLModel
     }
 
-    /// A model loaded for one generation. Release it right after: it is the largest thing here.
+    /// Idle-released cache so swiping between AI 3D photos reuses the GPU-loaded model without
+    /// paying the 1.5 s load cost on every photo, while releasing memory after 30 s idle.
+    private actor ModelCache {
+        static let shared = ModelCache()
+        private var box: ModelBox?
+        private var compute: Compute?
+        private var generation = 0
+        private var releaseTask: Task<Void, Never>?
+
+        func load(_ target: Compute) async throws -> ModelBox {
+            generation += 1
+            let token = generation
+            releaseTask?.cancel()
+            defer {
+                releaseTask = Task {
+                    try? await Task.sleep(for: .seconds(30))
+                    self.releaseIfIdle(token)
+                }
+            }
+            if let box, compute == target { return box }
+            box = nil
+            let configuration = MLModelConfiguration()
+            configuration.computeUnits = target == .neuralEngine ? .cpuAndNeuralEngine : .cpuAndGPU
+            let loaded = ModelBox(model: try await MLModel.load(contentsOf: compiledURL, configuration: configuration))
+            self.box = loaded
+            self.compute = target
+            return loaded
+        }
+
+        private func releaseIfIdle(_ token: Int) {
+            guard generation == token, box != nil else { return }
+            box = nil
+            compute = nil
+            RAVEMediaLog.stills.debug("Inpaint model released after idle")
+        }
+    }
+
     static func load(_ compute: Compute) async throws -> MLModel {
-        let configuration = MLModelConfiguration()
-        configuration.computeUnits = compute == .neuralEngine ? .cpuAndNeuralEngine : .cpuAndGPU
-        return try await MLModel.load(contentsOf: compiledURL, configuration: configuration)
+        try await ModelCache.shared.load(compute).model
     }
 }
 

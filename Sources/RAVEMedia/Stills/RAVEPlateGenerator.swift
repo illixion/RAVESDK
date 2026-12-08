@@ -63,8 +63,8 @@ public enum RAVEPlateGenerator {
             var options = DepthPlateBuilder.Options()
             let scale = max(Float(max(w, h)) / 1024.0, 0.35)
             options.cliffRadius = max(2, Int((3.0 * scale).rounded()))
-            options.edgeGrow = max(2, Int((4.0 * scale).rounded()))
-            options.edgeMargin = max(2, Int((5.0 * scale).rounded()))
+            options.edgeGrow = 1
+            options.edgeMargin = max(3, Int((5.0 * scale).rounded()))
             options.reach = max(settings.depthSpan * sin(settings.maxAngle * .pi / 180) * Float(h), Float(h) * 0.13)
             let field = PlateDepth(width: w, height: h, values: z)
             let plan = DepthPlateBuilder.plan(depth: field, options: options)
