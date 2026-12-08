@@ -59,10 +59,13 @@ public enum RAVEPlateGenerator {
         while true {
             let (rgba, w, h) = try resample(image, longSide: longSide)
             var z = depthField(depth, width: w, height: h)
-            soften(&z, width: w, height: h)
+            refineDepth(&z, rgba: rgba, width: w, height: h)
             var options = DepthPlateBuilder.Options()
-            options.rimWidth = max(8, max(w, h) / 96)
-            options.reach = settings.depthSpan * sin(settings.maxAngle * .pi / 180) * Float(h)
+            let scale = max(Float(max(w, h)) / 1024.0, 0.35)
+            options.cliffRadius = max(2, Int((3.0 * scale).rounded()))
+            options.edgeGrow = max(2, Int((4.0 * scale).rounded()))
+            options.edgeMargin = max(2, Int((5.0 * scale).rounded()))
+            options.reach = max(settings.depthSpan * sin(settings.maxAngle * .pi / 180) * Float(h), Float(h) * 0.13)
             let field = PlateDepth(width: w, height: h, values: z)
             let plan = DepthPlateBuilder.plan(depth: field, options: options)
             if compute != .classical, longSide > 640 {
@@ -120,16 +123,68 @@ public enum RAVEPlateGenerator {
         return out
     }
 
-    /// One 3×3 binomial pass, enough to take the staircase out of a hard step.
-    static func soften(_ z: inout [Float], width w: Int, height h: Int) {
-        var out = z
-        for y in 1..<(h - 1) {
-            for x in 1..<(w - 1) {
-                let i = y * w + x
-                out[i] = (4 * z[i] + 2 * (z[i - 1] + z[i + 1] + z[i - w] + z[i + w]) + z[i - w - 1] + z[i - w + 1] + z[i + w - 1] + z[i + w + 1]) / 16
+    /// Separable colour-guided joint bilateral filter: smooths monocular depth noise on continuous
+    /// surfaces while snapping depth transitions cleanly onto the picture's RGB edges.
+    static func refineDepth(_ z: inout [Float], rgba: [UInt8], width w: Int, height h: Int) {
+        let radius = 4
+        let inv2SigmaSpace2: Float = 1.0 / (2.0 * 2.2 * 2.2)
+        let inv2SigmaColor2: Float = 1.0 / (2.0 * 0.085 * 0.085)
+        var spatial = [Float](repeating: 0, count: radius * 2 + 1)
+        for d in -radius...radius {
+            spatial[d + radius] = exp(-Float(d * d) * inv2SigmaSpace2)
+        }
+        var tmp = z
+        for _ in 0..<2 {
+            // Horizontal pass
+            for y in 0..<h {
+                let row = y * w
+                for x in 0..<w {
+                    let ci = row + x
+                    let c4 = ci * 4
+                    let r0 = Float(rgba[c4]) / 255
+                    let g0 = Float(rgba[c4 + 1]) / 255
+                    let b0 = Float(rgba[c4 + 2]) / 255
+                    var sum: Float = 0, wsum: Float = 0
+                    let x0 = max(0, x - radius), x1 = min(w - 1, x + radius)
+                    for xx in x0...x1 {
+                        let ni = row + xx
+                        let n4 = ni * 4
+                        let dr = Float(rgba[n4]) / 255 - r0
+                        let dg = Float(rgba[n4 + 1]) / 255 - g0
+                        let db = Float(rgba[n4 + 2]) / 255 - b0
+                        let cDist2 = dr * dr + dg * dg + db * db
+                        let wt = spatial[xx - x + radius] * exp(-cDist2 * inv2SigmaColor2)
+                        sum += z[ni] * wt
+                        wsum += wt
+                    }
+                    tmp[ci] = wsum > 0 ? sum / wsum : z[ci]
+                }
+            }
+            // Vertical pass
+            for y in 0..<h {
+                let y0 = max(0, y - radius), y1 = min(h - 1, y + radius)
+                for x in 0..<w {
+                    let ci = y * w + x
+                    let c4 = ci * 4
+                    let r0 = Float(rgba[c4]) / 255
+                    let g0 = Float(rgba[c4 + 1]) / 255
+                    let b0 = Float(rgba[c4 + 2]) / 255
+                    var sum: Float = 0, wsum: Float = 0
+                    for yy in y0...y1 {
+                        let ni = yy * w + x
+                        let n4 = ni * 4
+                        let dr = Float(rgba[n4]) / 255 - r0
+                        let dg = Float(rgba[n4 + 1]) / 255 - g0
+                        let db = Float(rgba[n4 + 2]) / 255 - b0
+                        let cDist2 = dr * dr + dg * dg + db * db
+                        let wt = spatial[yy - y + radius] * exp(-cDist2 * inv2SigmaColor2)
+                        sum += tmp[ni] * wt
+                        wsum += wt
+                    }
+                    z[ci] = wsum > 0 ? sum / wsum : tmp[ci]
+                }
             }
         }
-        z = out
     }
 
     /// Composites crisp full-resolution source pixels onto each plate's seen region (keeping the

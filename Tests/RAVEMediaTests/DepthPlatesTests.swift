@@ -26,9 +26,12 @@ import Testing
 
     @Test func fillIsFarSideColourUnderTheNearSquare() async throws {
         let (rgba, depth) = Self.scene()
-        var o = DepthPlateBuilder.Options(); o.reach = 6
+        var o = DepthPlateBuilder.Options()
+        o.reach = 6
+        o.edgeGrow = 0
+        o.edgeMargin = 1
         let set = try await DepthPlateBuilder.build(rgba: rgba, depth: depth, options: o)
-        #expect(set.plates.count == 5)
+        #expect(set.plates.count == 2)
         let back = set.plates[0]
         let w = depth.width
         // Just inside the square's edge: made up, green, and drawn.
@@ -38,16 +41,47 @@ import Testing
         // Deep inside, beyond reach: not drawn on the back plate.
         let deep = 24 * w + 32
         #expect(back.rgba[deep * 4 + 3] == 0)
-        // The square belongs to the top plate, red, and the back plate's surface never rises above its bound.
-        let top = set.plates[4]
+        // The square belongs to the top plate, red, and the back plate's filled depth stays behind the square.
+        let top = set.plates[1]
         #expect(top.rgba[deep * 4 + 3] == 255 && top.rgba[deep * 4] == 255)
-        #expect(back.depth.max()! <= back.upper + 1e-6)
+        #expect(back.depth[i] < top.depth[i])
+    }
+
+    @Test func continuousSurfaceProducesSingleUnbrokenPlate() async throws {
+        let w = 128, h = 64
+        let rgba = [UInt8](repeating: 180, count: w * h * 4)
+        var z = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                // Continuous floor/wall spanning almost the entire depth range (0.05 … 0.95).
+                z[y * w + x] = 0.05 + 0.90 * Float(x) / Float(w - 1)
+            }
+        }
+        let set = try await DepthPlateBuilder.build(rgba: rgba, depth: PlateDepth(width: w, height: h, values: z))
+        #expect(set.plates.count == 1)
+        #expect(set.plates[0].filledPixels == 0)
+    }
+
+    @Test func tinyNoisyDepthPatchesDoNotFloat() async throws {
+        let w = 128, h = 96
+        let rgba = [UInt8](repeating: 140, count: w * h * 4)
+        var z = [Float](repeating: 0.2, count: w * h)
+        // Scatter 4 tiny 3×3 noisy near-depth spikes (< minComponentFraction).
+        for (ox, oy) in [(20, 20), (60, 30), (95, 50), (40, 75)] {
+            for dy in 0..<3 {
+                for dx in 0..<3 {
+                    z[(oy + dy) * w + (ox + dx)] = 0.95
+                }
+            }
+        }
+        let set = try await DepthPlateBuilder.build(rgba: rgba, depth: PlateDepth(width: w, height: h, values: z))
+        #expect(set.plates.count == 1)
     }
 }
 
 @Suite struct DepthPlateRimTests {
-    /// A soft ramp between a far and a near surface falls through every middle plate's band; those slivers
-    /// must not become plates of their own.
+    /// A soft ramp between a far and a near surface must produce only the far and near surfaces,
+    /// never intermediate ghost sliver plates.
     @Test func softRampLeavesNoSliversInTheMiddlePlates() async throws {
         let w = 96, h = 32
         var rgba = [UInt8](repeating: 255, count: w * h * 4)
@@ -59,14 +93,7 @@ import Testing
         } }
         var o = DepthPlateBuilder.Options(); o.reach = 6; o.edgeMargin = 0
         let plan = DepthPlateBuilder.plan(depth: PlateDepth(width: w, height: h, values: z), options: o)
-        for k in 1...3 {
-            let own = (0..<(w * h)).filter { plan.drawn[k][$0] == 1 && plan.fill[k][$0] == 0 }.count
-            #expect(own == 0, "plate \(k) kept \(own) rim pixels")
-        }
-        var keep = o; keep.rimWidth = 0; keep.edgeMargin = 0
-        let old = DepthPlateBuilder.plan(depth: PlateDepth(width: w, height: h, values: z), options: keep)
-        let slivers = (1...3).map { k in (0..<(w * h)).filter { old.drawn[k][$0] == 1 && old.fill[k][$0] == 0 }.count }.reduce(0, +)
-        #expect(slivers > 0)
+        #expect(plan.drawn.count == 2)
         _ = rgba
     }
 }

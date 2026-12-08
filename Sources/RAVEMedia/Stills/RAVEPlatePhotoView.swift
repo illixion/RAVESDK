@@ -172,7 +172,8 @@ public struct RAVEPlatePhotoView: View {
             guard let texture = Self.texture(plate: plate, width: plates.width, height: plates.height),
                   let resource = try? await TextureResource(image: texture, options: .init(semantic: .color, mipmapsMode: .allocateAndGenerateAll)),
                   let built = try? PlateRig.makePlate(plate: plate, width: plates.width, height: plates.height,
-                                                      widthMeters: aspect, heightMeters: 1, span: depthSpan),
+                                                      widthMeters: aspect, heightMeters: 1, span: depthSpan,
+                                                      borderSkirt: true),
                   let mesh = try? await MeshResource(from: built.mesh)
             else { continue }
             var material = UnlitMaterial(applyPostProcessToneMap: false)
@@ -261,18 +262,32 @@ final class PlateRig {
     var portalSpanMeters: Float = 0.5
     var lastPortalMeshKey: SIMD3<Int> = .zero
 
-    static func makePlate(plate: DepthPlate, width: Int, height: Int, widthMeters: Float, heightMeters: Float, span: Float) throws -> Built {
-        let cols = min(width, 220), rows = max(2, min(height, Int(Float(cols) * Float(height) / Float(width))))
+    static func makePlate(
+        plate: DepthPlate, width: Int, height: Int, widthMeters: Float, heightMeters: Float, span: Float,
+        borderSkirt: Bool = false
+    ) throws -> Built {
+        let innerCols = min(width, 256)
+        let innerRows = max(2, min(height, Int(Float(innerCols) * Float(height) / Float(width))))
+        let pad = borderSkirt ? 1 : 0
+        let cols = innerCols + 2 * pad
+        let rows = innerRows + 2 * pad
+        let skirtOverscan: Float = 0.35
         var base: [SIMD3<Float>] = [], uvs: [SIMD2<Float>] = []
+        base.reserveCapacity(cols * rows)
+        uvs.reserveCapacity(cols * rows)
         for j in 0..<rows {
-            let v = Float(j) / Float(rows - 1)
-            let y = min(Int(v * Float(height - 1) + 0.5), height - 1)
+            let ij = j - pad
+            let vClamped = Float(min(max(ij, 0), innerRows - 1)) / Float(innerRows - 1)
+            let vPos: Float = ij < 0 ? -skirtOverscan : (ij >= innerRows ? 1 + skirtOverscan : vClamped)
+            let y = min(Int(vClamped * Float(height - 1) + 0.5), height - 1)
             for i in 0..<cols {
-                let u = Float(i) / Float(cols - 1)
-                let x = min(Int(u * Float(width - 1) + 0.5), width - 1)
+                let ii = i - pad
+                let uClamped = Float(min(max(ii, 0), innerCols - 1)) / Float(innerCols - 1)
+                let uPos: Float = ii < 0 ? -skirtOverscan : (ii >= innerCols ? 1 + skirtOverscan : uClamped)
+                let x = min(Int(uClamped * Float(width - 1) + 0.5), width - 1)
                 let z = (plate.depth[y * width + x] - 0.5) * span * heightMeters
-                base.append(SIMD3((u - 0.5) * widthMeters, (0.5 - v) * heightMeters, z))
-                uvs.append(SIMD2(u, 1 - v))
+                base.append(SIMD3((uPos - 0.5) * widthMeters, (0.5 - vPos) * heightMeters, z))
+                uvs.append(SIMD2(uClamped, 1 - vClamped))
             }
         }
         var indices: [UInt32] = []
