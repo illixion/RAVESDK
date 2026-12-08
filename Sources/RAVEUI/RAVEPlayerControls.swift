@@ -696,7 +696,10 @@ private struct PlayerTimelineRow: View {
     private func content(_ state: RAVEPlayerControlState, scrubSeconds: Binding<Double?>? = nil,
                          isScrubbing: Binding<Bool>? = nil) -> some View {
         PlayerTimelineContent(state: state, showsRemaining: showsRemaining, scrubSeconds: scrubSeconds ?? $scrubSeconds,
-                              isScrubbing: isScrubbing ?? $isScrubbing, isAccessoryScrolling: isAccessoryScrolling, seek: seek,
+                              isScrubbing: isScrubbing ?? $isScrubbing,
+                              scrubPosition: (scrubSeconds ?? $scrubSeconds).wrappedValue,
+                              scrubActive: (isScrubbing ?? $isScrubbing).wrappedValue,
+                              isAccessoryScrolling: isAccessoryScrolling, seek: seek,
                               onInteraction: onInteraction, onScrubbingChanged: onScrubbingChanged)
             .equatable()
     }
@@ -729,6 +732,8 @@ private struct PlayerTimelineContent: View, Equatable {
     let showsRemaining: Bool
     @Binding var scrubSeconds: Double?
     @Binding var isScrubbing: Bool
+    let scrubPosition: Double?
+    let scrubActive: Bool
     let isAccessoryScrolling: Bool
     let seek: (Double) -> Void
     let onInteraction: () -> Void
@@ -737,6 +742,8 @@ private struct PlayerTimelineContent: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.state == rhs.state && lhs.showsRemaining == rhs.showsRemaining
             && lhs.isAccessoryScrolling == rhs.isAccessoryScrolling
+            && lhs.scrubPosition == rhs.scrubPosition
+            && lhs.scrubActive == rhs.scrubActive
     }
 
     var body: some View { row(state) }
@@ -1130,6 +1137,7 @@ private struct HoldToScrubSlider: View {
                                 armed = true
                                 armBase = position
                                 armTranslation = latestTranslation
+                                scrubSeconds = position
                                 isScrubbing = true
                                 onEditingChanged(true)
                             }

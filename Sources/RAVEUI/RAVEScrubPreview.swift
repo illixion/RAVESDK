@@ -160,6 +160,9 @@ private struct ScrubPreviewOverlay: ViewModifier {
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.35), lineWidth: 1))
                 .shadow(radius: 6)
                 .offset(x: left, y: -(Self.height + 14))
+                #if os(visionOS)
+                .offset(z: 60)
+                #endif
         }
     }
 }

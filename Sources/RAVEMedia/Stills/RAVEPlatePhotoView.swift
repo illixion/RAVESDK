@@ -62,10 +62,10 @@ public struct RAVEPlatePhotoView: View {
     #if os(visionOS)
     @Environment(\.physicalMetrics) private var metrics
 
-    /// Deepest the nearest content stands out of the window, in points (the viewer HUD puts its input
-    /// targets in front of this).
+    /// Deepest the nearest content stands out of the window, in points (zero here:
+    /// far content is recessed behind the window plane).
     public nonisolated static let maxSpan: CGFloat = 64
-    public nonisolated static let inputTargetZ: CGFloat = maxSpan + 2
+    public nonisolated static let inputTargetZ: CGFloat = 4
 
     public var body: some View {
         GeometryReader { geometry in
@@ -79,9 +79,11 @@ public struct RAVEPlatePhotoView: View {
                 let spanPoints = min(max(min(size.width, size.height) * 0.08, 24), Self.maxSpan)
                 let spanMeters = Float(metrics.convert(spanPoints, to: .meters))
                 root.scale = SIMD3(height, height, spanMeters / depthSpan)
-                // Far content on the window's plane, near content out of it.
-                root.position.z = spanMeters / 2 + Float(metrics.convert(1, to: .meters))
+                // Nearest content on the window's plane (1 pt behind), far content recessed behind it
+                // so the plates never protrude forward over the ornaments.
+                root.position.z = -spanMeters / 2 - Float(metrics.convert(1, to: .meters))
             }
+            .frame(depth: 0, alignment: .front)
             .task(id: contentID) { await build() }
         }
         .allowsHitTesting(false)
@@ -183,7 +185,7 @@ final class PlateRig {
                 let x = min(Int(u * Float(width - 1) + 0.5), width - 1)
                 let z = (plate.depth[y * width + x] - 0.5) * span * heightMeters
                 base.append(SIMD3((u - 0.5) * widthMeters, (0.5 - v) * heightMeters, z))
-                uvs.append(SIMD2(u, v))
+                uvs.append(SIMD2(u, 1 - v))
             }
         }
         var indices: [UInt32] = []
