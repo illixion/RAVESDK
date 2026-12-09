@@ -77,6 +77,44 @@ import Testing
         let set = try await DepthPlateBuilder.build(rgba: rgba, depth: PlateDepth(width: w, height: h, values: z))
         #expect(set.plates.count == 1)
     }
+
+    @Test func vividForegroundNeverTintsNeutralGrayBackground() async throws {
+        // Regression test: a vivid purple foreground occluder over a neutral gray background
+        // must produce pure neutral gray in the disoccluded background fill (zero purple bleed or tint).
+        let w = 160, h = 120
+        var rgba = [UInt8](repeating: 255, count: w * h * 4)
+        var z = [Float](repeating: 0.15, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                let inForeground = (50..<110).contains(x) && (20..<120).contains(y)
+                if inForeground {
+                    rgba[i * 4] = 190; rgba[i * 4 + 1] = 20; rgba[i * 4 + 2] = 220 // vivid purple
+                    z[i] = 0.85
+                } else {
+                    rgba[i * 4] = 160; rgba[i * 4 + 1] = 160; rgba[i * 4 + 2] = 160 // neutral gray
+                }
+            }
+        }
+        var o = DepthPlateBuilder.Options()
+        o.reach = 20
+        o.edgeGrow = 1
+        o.edgeMargin = 4
+        let set = try await DepthPlateBuilder.build(rgba: rgba, depth: PlateDepth(width: w, height: h, values: z), options: o)
+        #expect(set.plates.count == 2)
+        let back = set.plates[0]
+        var checked = 0
+        for y in 25..<115 {
+            for x in 52..<66 {
+                let i = y * w + x
+                guard back.rgba[i * 4 + 3] == 255 else { continue }
+                let r = Int(back.rgba[i * 4]), g = Int(back.rgba[i * 4 + 1]), b = Int(back.rgba[i * 4 + 2])
+                #expect(abs(r - 160) <= 2 && abs(g - 160) <= 2 && abs(b - 160) <= 2)
+                checked += 1
+            }
+        }
+        #expect(checked > 500)
+    }
 }
 
 @Suite struct DepthPlateRimTests {

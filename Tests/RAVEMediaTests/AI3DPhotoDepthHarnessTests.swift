@@ -98,6 +98,11 @@ struct AI3DPhotoDepthHarnessTests {
         let role: DepthModelRole = CoreMLDepthProvider.hasAvailableModel(role: .preprocess) ? .preprocess : .realtime
         let provider = try #require(CoreMLDepthProvider(device: device, role: role))
 
+        let useLama = ProcessInfo.processInfo.environment["PLATE_INSPECT_LAMA"] == "1"
+        if useLama && !RAVEInpaintModel.isInstalled {
+            try await RAVEInpaintModel.install()
+        }
+
         let files = try fm.contentsOfDirectory(atPath: dir)
             .filter { $0.hasSuffix(".jpg") || $0.hasSuffix(".jpeg") || $0.hasSuffix(".png") }
             .sorted()
@@ -112,7 +117,8 @@ struct AI3DPhotoDepthHarnessTests {
             }
             var settings = RAVEPlateGenerator.Settings()
             settings.outputLongSide = 1024
-            let output = try await RAVEPlateGenerator.generate(image: image, depth: depth, settings: settings, forceClassical: true)
+            if useLama { settings.compute = .gpu }
+            let output = try await RAVEPlateGenerator.generate(image: image, depth: depth, settings: settings, forceClassical: !useLama)
             let set = output.plates
 
             // Save depth map visualization
@@ -126,7 +132,7 @@ struct AI3DPhotoDepthHarnessTests {
 
             // Quantitative metrics
             let metrics = Self.measureArtifacts(set: set, depth: depth)
-            print("INSPECT[\(name)] plates=\(set.plates.count) size=\(set.width)x\(set.height) smoothSeams=\(metrics.smoothSeamPixels) tinyIslands=\(metrics.tinyIslands) totalFilled=\(metrics.totalFilled)")
+            print("INSPECT[\(name)] compute=\(output.compute.rawValue) ms=\(Int(output.seconds * 1000)) plates=\(set.plates.count) size=\(set.width)x\(set.height) smoothSeams=\(metrics.smoothSeamPixels) tinyIslands=\(metrics.tinyIslands) totalFilled=\(metrics.totalFilled)")
         }
     }
 

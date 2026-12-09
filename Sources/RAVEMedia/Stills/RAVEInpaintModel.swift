@@ -74,15 +74,15 @@ public enum RAVEInpaintModel {
 
     public enum Compute: String, Sendable { case gpu, neuralEngine, classical }
 
-    /// GPU whenever the model is installed, Low Power Mode is off, and there is memory headroom
-    /// (Vision Pro: 1.5 s load, 0.15 s/crop, 391 MB peak). The Neural Engine path is never chosen
-    /// automatically because its Core ML ANE specialization takes 17–150+ s per load, peaks at
-    /// 0.9–1.3 GB, and contends with live video depth / frame interpolation on the ANE.
+    /// Always selects the local structure-preserving exemplar filler (`.classical`).
+    /// The 6-bit palettized `Dadm-n/lama-dilated-coreml` model collapses to dark purple on
+    /// Metal GPU FP16 for masks >= 80 px wide, exhibits a strong magenta tint even on CPU FP32,
+    /// and stalls for 17–255 s compiling on the Neural Engine. Callers may still force `.gpu`
+    /// explicitly via `RAVEPlateGenerator.Settings.compute` for debugging.
     @MainActor
     public static func chooseCompute(availableMemoryBytes: Int = RAVEMemoryProbe.availableBytes()) -> Compute {
-        guard isInstalled else { return .classical }
-        if ProcessInfo.processInfo.isLowPowerModeEnabled { return .classical }
-        return availableMemoryBytes > 1_500_000_000 ? .gpu : .classical
+        _ = availableMemoryBytes
+        return .classical
     }
 
     // MARK: Neural Engine warm-up

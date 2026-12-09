@@ -64,7 +64,7 @@ public enum RAVEPlateGenerator {
             let scale = max(Float(max(w, h)) / 1024.0, 0.35)
             options.cliffRadius = max(2, Int((3.0 * scale).rounded()))
             options.edgeGrow = 1
-            options.edgeMargin = max(3, Int((5.0 * scale).rounded()))
+            options.edgeMargin = max(4, Int((6.0 * scale).rounded()))
             options.reach = max(settings.depthSpan * sin(settings.maxAngle * .pi / 180) * Float(h), Float(h) * 0.13)
             let field = PlateDepth(width: w, height: h, values: z)
             let plan = DepthPlateBuilder.plan(depth: field, options: options)
@@ -72,7 +72,7 @@ public enum RAVEPlateGenerator {
                 let windows = plan.fill.map { PlateCropPlanner.windows(fill: $0, width: w, height: h).count }.reduce(0, +)
                 if windows > settings.maxWindows { longSide = Int(Float(longSide) * 0.8); continue }
             }
-            let filler: PlateFiller = compute == .classical ? PushPullFiller() : CoreMLInpaintFiller(compute: compute)
+            let filler: PlateFiller = compute == .classical ? ExemplarInpaintFiller() : CoreMLInpaintFiller(compute: compute)
             var usedCompute = compute
             let workingSet: DepthPlateSet
             do {

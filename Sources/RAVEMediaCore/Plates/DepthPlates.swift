@@ -190,11 +190,19 @@ public enum DepthPlateBuilder {
             var draw = [UInt8](repeating: 0, count: n)
 
             if anyCovering {
-        // Only fill inside `covering` within `reach` of a REAL cliff edge (never along
+                // Only fill inside `covering` within `reach` of a REAL cliff edge (never along
                 // continuous boundaries where a foreground object rests on a floor/surface).
+                // Also extend `made` by up to 2 px outside `coveringCliff` (within `edgeMargin`)
+                // so any soft anti-aliased foreground hairline on the base plate is replaced with
+                // clean background fill instead of showing as a dark outline at oblique angles.
                 let distFromCliff = distanceToOne(of: coveringCliff, width: w, height: h, cap: options.reach + Float(options.edgeMargin) + 2)
-                for i in 0..<n where covering[i] == 1 && distFromCliff[i] <= options.reach {
-                    made[i] = 1
+                let outerBleed = Float(min(3, max(options.edgeMargin, 0)))
+                for i in 0..<n {
+                    if covering[i] == 1 && distFromCliff[i] <= options.reach {
+                        made[i] = 1
+                    } else if covering[i] == 0 && ownMask[i] == 1 && outerBleed > 0 && distFromCliff[i] <= outerBleed {
+                        made[i] = 1
+                    }
                 }
                 // Build trustworthy far-side `source`: only pixels on `ownMask` outside `covering`
                 // and outside `edgeMargin` from any cliff — AND only pixels that are NOT at
@@ -371,8 +379,9 @@ public enum DepthPlateBuilder {
 
         // Grow inward from near-side cliff seeds along continuous depth (never crossing a cliff
         // AND never descending below the cliff's foreground floor `floorZ`, so soft hair/fur ramps
-        // can never leak into the background!).
-        let distToNearSeed = distanceToOne(of: nearSeed, width: w, height: h, cap: Float(inwardLimit) + 2)
+        // and receding floors can never leak into the background, while wide foreground bodies
+        // peel completely without leaving un-peeled interior holes on the base plate).
+        _ = inwardLimit
         let stepLimit = max(options.cliffThreshold * 0.45, 0.025)
         var visited = [UInt8](repeating: 0, count: n)
         var queue = [Int]()
@@ -381,7 +390,6 @@ public enum DepthPlateBuilder {
             visited[i] = 1
             queue.append(i)
         }
-        let inwardFloat = Float(inwardLimit)
         var head = 0
         while head < queue.count {
             let cur = queue[head]; head += 1
@@ -390,7 +398,6 @@ public enum DepthPlateBuilder {
             let fz = floorZ[cur]
             @inline(__always) func tryVisit(_ nb: Int) {
                 guard peeled[nb] == 0, visited[nb] == 0, farSide[nb] == 0 else { return }
-                guard distToNearSeed[nb] <= inwardFloat else { return }
                 let zn = z[nb]
                 guard zn >= fz, abs(zn - zc) <= stepLimit else { return }
                 visited[nb] = 1
@@ -477,7 +484,7 @@ public enum DepthPlateBuilder {
 
     /// Builds every plate. `rgba` is the picture at the depth map's size.
     public static func build(
-        rgba: [UInt8], depth: PlateDepth, options: Options = Options(), filler: PlateFiller = PushPullFiller()
+        rgba: [UInt8], depth: PlateDepth, options: Options = Options(), filler: PlateFiller = ExemplarInpaintFiller()
     ) async throws -> DepthPlateSet {
         precondition(rgba.count == depth.width * depth.height * 4)
         let plan = plan(depth: depth, options: options)
