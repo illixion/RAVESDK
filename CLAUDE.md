@@ -1207,6 +1207,14 @@ visionOS gives apps no face tracking, but the one camera an app gets is the Pers
 Persona's face is the system's live reading of the wearer's from the headset's inner cameras.
 So reading the Persona's face with Vision is face tracking, at one remove.
 
+- **The Persona follows the face when the window is head-anchored.** The Persona is drawn as
+  seen from one of the app's windows. A transparent window hosting a RealityKit head anchor
+  (`AnchorEntity(.head)`) with a SwiftUI view attached keeps the Persona on the wearer's face
+  continuously, through head movement, with a brief lag. Confirmed on the headset.
+  Recreating that window's scene turns the feed window-relative, so keep the window and
+  restart only capture. spatial-ai-character's `FaceCameraWindow` and `docs/face-tracking.md`
+  are the working setup.
+
 - **Sides are geometric, never Vision's names.** Vision's `leftEye` is the eye on the image's
   left (checked on a portrait and its mirror image, macOS 27), so the solver assigns sides by
   position and a `mirroredImage` flag says which way round the picture is. An ordinary camera

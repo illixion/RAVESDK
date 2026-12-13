@@ -15,10 +15,12 @@
  or a movie) can stand in for the camera, for the simulator, which has no
  Persona.
 
- **The Persona is drawn as seen from one of the app's windows.** Which one,
- and how a caller keeps it in front of the face, is the app's business
- (spatial-ai-character opens a transparent window of its own in front of the
- wearer first; see its docs/face-tracking.md).
+ **The Persona is drawn as seen from one of the app's windows.** A transparent
+ window whose view is head-anchored (a RealityKit head anchor with a SwiftUI view
+ attached) keeps the Persona on the wearer's face continuously, through head
+ movement, with a brief lag. Which window, and how a caller reopens it if it ends
+ up behind the wearer, is the app's business (spatial-ai-character's
+ docs/face-tracking.md has the working setup).
 
  The camera is device-exclusive across processes: a WebKit page or another
  capture session holding it interrupts this one.
