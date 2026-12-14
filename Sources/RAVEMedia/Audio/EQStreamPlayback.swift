@@ -49,7 +49,13 @@ public struct EQStreamChunk: @unchecked Sendable {
     public let buffer: AVAudioPCMBuffer
     /// Seconds on the item's timeline of the buffer's first frame.
     public let time: Double
-    public init(buffer: AVAudioPCMBuffer, time: Double) { self.buffer = buffer; self.time = time }
+    /// True when the lookahead reader already ran ML speech separation on this chunk.
+    public var mlProcessed: Bool
+    public init(buffer: AVAudioPCMBuffer, time: Double, mlProcessed: Bool = false) {
+        self.buffer = buffer
+        self.time = time
+        self.mlProcessed = mlProcessed
+    }
 }
 
 /// A stream's audio from some time on, a chunk at a time; nil at its end.
@@ -189,7 +195,11 @@ public final class EQStreamPlayback {
 
     func syncCompressorState() {
         guard let eq else { return }
-        compressor.setEnabled(eq.stableAudioEnabled && !stableAudioBypassed)
+        let active = eq.stableAudioEnabled && !stableAudioBypassed
+        let modelURL = (active && eq.stableAudioMLEnabled) ? SpeechEnhancementModelManager.compiledModelURL() : nil
+        engine.setMLSpeechConfig(enabled: modelURL != nil, bedDuckMaxDB: eq.stableAudioDuckingDB, modelURL: modelURL)
+        // Wideband compressor remains as fallback for chunks not processed by SpeechSeparator.
+        compressor.setEnabled(active && modelURL == nil)
     }
 
     private func setSounding(_ sounding: Bool) {
@@ -258,7 +268,20 @@ nonisolated final class EQStreamEngine: @unchecked Sendable {
     /// The stream path gave up; nil when there was nothing to read.
     var onFailure: (@Sendable (String?) -> Void)?
 
-    // Shared with the reader task and the main actor.
+    private struct MLConfig {
+        var enabled = false
+        var bedDuckMaxDB: Float = 10
+        var modelURL: URL?
+    }
+    private let mlConfigLock = OSAllocatedUnfairLock(initialState: MLConfig())
+
+    func setMLSpeechConfig(enabled: Bool, bedDuckMaxDB: Float, modelURL: URL?) {
+        mlConfigLock.withLock {
+            $0.enabled = enabled
+            $0.bedDuckMaxDB = bedDuckMaxDB
+            $0.modelURL = modelURL
+        }
+    }
     private let shared = OSAllocatedUnfairLock(initialState: Shared())
     private struct Shared {
         var running = false
@@ -378,7 +401,10 @@ nonisolated final class EQStreamEngine: @unchecked Sendable {
         setSounding(false)
 
         let makeReader = makeReader
+        let mlConfigLock = mlConfigLock
         readerTask = Task.detached(priority: .userInitiated) { [weak self, shared] in
+            var separator: SpeechSeparator?
+            var separatorURL: URL?
             do {
                 guard let reader = try await makeReader(time) else {
                     // Not a stream the host reads (a file with no audio at all): nothing to equalise.
@@ -390,16 +416,36 @@ nonisolated final class EQStreamEngine: @unchecked Sendable {
                         try await Task.sleep(for: .milliseconds(50))
                     }
                     guard shared.withLock({ $0.generation == generation && $0.running }) else { return }
-                    let chunk = try await reader()
+                    guard var chunk = try await reader() else {
+                        self?.queue.async {
+                            guard let self, self.shared.withLock({ $0.generation == generation }) else { return }
+                            self.readerDone = true
+                        }
+                        return
+                    }
+                    let cfg = mlConfigLock.withLock { $0 }
+                    if cfg.enabled, let modelURL = cfg.modelURL {
+                        if separator == nil || separatorURL != modelURL {
+                            separator = try? SpeechSeparator(compiledModelURL: modelURL)
+                            separatorURL = modelURL
+                        }
+                        if let separator {
+                            do {
+                                try separator.processBuffer(chunk.buffer, bedDuckMaxDB: cfg.bedDuckMaxDB)
+                                chunk.mlProcessed = true
+                            } catch {
+                                // Fall back to unaltered chunk (compressor handles it if enabled).
+                            }
+                        }
+                    }
                     guard let self else { return }
+                    let finalChunk = chunk
                     self.queue.async {
                         guard self.shared.withLock({ $0.generation == generation }) else { return }
-                        guard let chunk else { self.readerDone = true; return }
-                        self.pending.append(chunk)
-                        let end = chunk.time + Double(chunk.buffer.frameLength) / chunk.buffer.format.sampleRate
+                        self.pending.append(finalChunk)
+                        let end = finalChunk.time + Double(finalChunk.buffer.frameLength) / finalChunk.buffer.format.sampleRate
                         self.pendingEnd = max(self.pendingEnd ?? end, end)
                     }
-                    if chunk == nil { return }
                 }
             } catch is CancellationError {
             } catch {
@@ -493,7 +539,7 @@ nonisolated final class EQStreamEngine: @unchecked Sendable {
             guard let format, let sample = Self.sampleBuffer(from: chunk.buffer, skipping: skip,
                                                               at: CMTime(value: start + Int64(skip), timescale: CMTimeScale(sampleRate)),
                                                               description: format.description, processor: processor,
-                                                              compressor: compressor) else { continue }
+                                                              compressor: chunk.mlProcessed ? nil : compressor) else { continue }
             renderer.enqueue(sample)
             nextFrame = start + Int64(frames)
             enqueuedEnd = Double(start + Int64(frames)) / sampleRate

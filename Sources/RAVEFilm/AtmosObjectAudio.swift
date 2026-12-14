@@ -200,11 +200,20 @@ public final class AtmosObjectAudio: @unchecked Sendable {
     /// Peak |sample| per channel since the UI last read it.
     let peak: UnsafeMutablePointer<Float>
 
-    /// Real-time Stable Audio dynamics across all object channels.
+    /// Real-time Stable Audio dynamics across object channels: speech-carrying
+    /// objects are levelled without ducking, while non-speech bed/effects duck
+    /// under active dialogue.
     public let stableAudioEnabled = Atomic<Bool>(false)
     private let stableTargetGain = Atomic<UInt32>(Float(1).bitPattern)
     private let stableEnvelopeDB = Atomic<UInt32>(Float(-60).bitPattern)
+    private let stableSpeechActive = Atomic<UInt32>(Float(0).bitPattern)
+    private let stableSpeechLevelDB = Atomic<UInt32>(Float(-27).bitPattern)
     private let renderRMS: UnsafeMutablePointer<Float>
+    private let renderVoiceRMS: UnsafeMutablePointer<Float>
+    private let channelSpeechScore: UnsafeMutablePointer<Float>
+    private let voiceHPState: UnsafeMutablePointer<Float>
+    private let voiceHPPrevIn: UnsafeMutablePointer<Float>
+    private let voiceLPState: UnsafeMutablePointer<Float>
     private let currentStableGain: UnsafeMutablePointer<Float>
 
     /// Slots for `scene` within `budgetBytes` of samples: six for a typical
@@ -239,6 +248,16 @@ public final class AtmosObjectAudio: @unchecked Sendable {
         peak.initialize(repeating: 0, count: channelCount)
         renderRMS = .allocate(capacity: channelCount)
         renderRMS.initialize(repeating: 0, count: channelCount)
+        renderVoiceRMS = .allocate(capacity: channelCount)
+        renderVoiceRMS.initialize(repeating: 0, count: channelCount)
+        channelSpeechScore = .allocate(capacity: channelCount)
+        channelSpeechScore.initialize(repeating: 0, count: channelCount)
+        voiceHPState = .allocate(capacity: channelCount)
+        voiceHPState.initialize(repeating: 0, count: channelCount)
+        voiceHPPrevIn = .allocate(capacity: channelCount)
+        voiceHPPrevIn.initialize(repeating: 0, count: channelCount)
+        voiceLPState = .allocate(capacity: channelCount)
+        voiceLPState.initialize(repeating: 0, count: channelCount)
         currentStableGain = .allocate(capacity: channelCount)
         currentStableGain.initialize(repeating: 1, count: channelCount)
         // Drift that forces a re-anchor: 50 ms, well past buffer-to-buffer
@@ -253,6 +272,11 @@ public final class AtmosObjectAudio: @unchecked Sendable {
         currentGain.deallocate()
         peak.deallocate()
         renderRMS.deallocate()
+        renderVoiceRMS.deallocate()
+        channelSpeechScore.deallocate()
+        voiceHPState.deallocate()
+        voiceHPPrevIn.deallocate()
+        voiceLPState.deallocate()
         currentStableGain.deallocate()
     }
 
@@ -456,43 +480,105 @@ public final class AtmosObjectAudio: @unchecked Sendable {
         currentGain[ch] = to
         equalizer.process(channel: ch, samples: out, count: n)
 
-        // Update this channel's RMS for linked Stable Audio dynamics, and apply the shared gain.
+        // Update this channel's full-band + voice-band (250 Hz - 3.5 kHz) RMS
+        // for speech-aware Stable Audio dynamics.
+        let sr = Float(max(sampleRate, 8000))
+        let hpAlpha = exp(-2 * Float.pi * 250 / sr)
+        let lpAlpha = 1 - exp(-2 * Float.pi * 3500 / sr)
+        var hpY = voiceHPState[ch]
+        var hpPrevX = voiceHPPrevIn[ch]
+        var lpY = voiceLPState[ch]
         var sumSq: Float = 0
+        var voiceSq: Float = 0
         for i in 0 ..< n {
             let s = out[i]
             sumSq += s * s
+            hpY = hpAlpha * (hpY + s - hpPrevX)
+            hpPrevX = s
+            lpY += (hpY - lpY) * lpAlpha
+            voiceSq += lpY * lpY
         }
-        renderRMS[ch] = sqrt(sumSq / Float(max(n, 1)))
+        voiceHPState[ch] = hpY
+        voiceHPPrevIn[ch] = hpPrevX
+        voiceLPState[ch] = lpY
+        let chRMS = sqrt(sumSq / Float(max(n, 1)))
+        let chVoiceRMS = sqrt(voiceSq / Float(max(n, 1)))
+        renderRMS[ch] = chRMS
+        renderVoiceRMS[ch] = chVoiceRMS
+
+        let blockSeconds = Float(max(n, 1)) / sr
+        let chDB = 20 * log10(max(chRMS, 1e-6))
+        let chVoiceDB = 20 * log10(max(chVoiceRMS, 1e-6))
+        let isSpeechLike: Float = (chVoiceDB > -52 && (chVoiceDB - chDB) > -4.5) ? 1 : 0
+        let scCoeff = 1 - exp(-blockSeconds / (isSpeechLike > channelSpeechScore[ch] ? 0.03 : 0.30))
+        channelSpeechScore[ch] += (isSpeechLike - channelSpeechScore[ch]) * scCoeff
+
         let stableOn = stableAudioEnabled.load(ordering: .relaxed)
         if ch == 0 {
             if stableOn {
-                var mixSq: Float = 0
+                var speechSq: Float = 0
+                var bedSq: Float = 0
+                var maxSpeechScore: Float = 0
                 for c in 0 ..< channelCount {
                     let r = renderRMS[c]
-                    mixSq += r * r
+                    let sc = channelSpeechScore[c]
+                    maxSpeechScore = max(maxSpeechScore, sc)
+                    if sc > 0.35 {
+                        speechSq += r * r
+                    } else {
+                        bedSq += r * r
+                    }
                 }
-                let rmsDB = 10 * log10(max(mixSq, 1e-12))
-                let blockSeconds = Float(max(n, 1)) / Float(max(sampleRate, 8000))
-                let prevEnv = Float(bitPattern: stableEnvelopeDB.load(ordering: .relaxed))
-                let coeff = 1 - exp(-blockSeconds / (rmsDB > prevEnv ? 0.03 : 0.40))
-                let env = prevEnv + (rmsDB - prevEnv) * coeff
-                stableEnvelopeDB.store(env.bitPattern, ordering: .relaxed)
-                let targetDB: Float
-                if env <= -60 {
-                    targetDB = 0
-                } else if env <= -20 {
-                    let gate = min(1, max(0, (env + 60) / 10))
-                    targetDB = min(9, max(-15, -24 - env)) * gate
+                stableSpeechActive.store(maxSpeechScore.bitPattern, ordering: .relaxed)
+                let speechDB = 10 * log10(max(speechSq, 1e-12))
+                let bedDB = 10 * log10(max(bedSq, 1e-12))
+
+                if maxSpeechScore > 0.35 && speechDB > -52 {
+                    let prevSpeech = Float(bitPattern: stableSpeechLevelDB.load(ordering: .relaxed))
+                    let lvlCoeff = 1 - exp(-blockSeconds / 0.45)
+                    let nextSpeech = prevSpeech + (speechDB - prevSpeech) * lvlCoeff
+                    stableSpeechLevelDB.store(nextSpeech.bitPattern, ordering: .relaxed)
+                    let speechGainDB = max(-6, min(9, -24 - nextSpeech))
+                    stableTargetGain.store(pow(10, speechGainDB / 20).bitPattern, ordering: .relaxed)
                 } else {
-                    targetDB = max(-15, -4 - (env + 20) * (2.0 / 3.0))
+                    let prevEnv = Float(bitPattern: stableEnvelopeDB.load(ordering: .relaxed))
+                    let coeff = 1 - exp(-blockSeconds / (bedDB > prevEnv ? 0.03 : 0.40))
+                    let env = prevEnv + (bedDB - prevEnv) * coeff
+                    stableEnvelopeDB.store(env.bitPattern, ordering: .relaxed)
+                    let targetDB: Float
+                    if env <= -60 {
+                        targetDB = 0
+                    } else if env <= -20 {
+                        let gate = min(1, max(0, (env + 60) / 10))
+                        targetDB = min(9, max(-15, -24 - env)) * gate
+                    } else {
+                        targetDB = max(-15, -4 - (env + 20) * (2.0 / 3.0))
+                    }
+                    stableTargetGain.store(pow(10, targetDB / 20).bitPattern, ordering: .relaxed)
                 }
-                stableTargetGain.store(pow(10, targetDB / 20).bitPattern, ordering: .relaxed)
             } else {
                 stableEnvelopeDB.store(Float(-60).bitPattern, ordering: .relaxed)
+                stableSpeechActive.store(Float(0).bitPattern, ordering: .relaxed)
+                stableSpeechLevelDB.store(Float(-27).bitPattern, ordering: .relaxed)
                 stableTargetGain.store(Float(1).bitPattern, ordering: .relaxed)
             }
         }
-        let targetStable = stableOn ? Float(bitPattern: stableTargetGain.load(ordering: .relaxed)) : 1
+        let targetStable: Float
+        if stableOn {
+            let speechActive = Float(bitPattern: stableSpeechActive.load(ordering: .relaxed))
+            let baseGain = Float(bitPattern: stableTargetGain.load(ordering: .relaxed))
+            if speechActive > 0.35 && channelSpeechScore[ch] <= 0.35 {
+                // Non-speech object/bed ducks under active speech instead of ducking dialogue.
+                let speechLevel = Float(bitPattern: stableSpeechLevelDB.load(ordering: .relaxed))
+                let excess = max(0, chDB - (speechLevel + 3))
+                let duckDB = -min(9, excess) * speechActive
+                targetStable = pow(10, duckDB / 20)
+            } else {
+                targetStable = baseGain
+            }
+        } else {
+            targetStable = 1
+        }
         let startStable = currentStableGain[ch]
         if stableOn || abs(startStable - 1) > 0.0001 || abs(targetStable - 1) > 0.0001 {
             let stableStep = (targetStable - startStable) / Float(max(n, 1))

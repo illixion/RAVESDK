@@ -54,6 +54,23 @@ public final class RAVEAudioEQ {
         }
     }
 
+    /// When true and the Core ML speech model is installed, Stable Audio uses
+    /// lookahead neural speech separation instead of wideband compression.
+    public var stableAudioMLEnabled: Bool = true {
+        didSet {
+            guard stableAudioMLEnabled != oldValue else { return }
+            updateStreams()
+        }
+    }
+
+    /// Maximum attenuation (dB) applied to the non-speech bed during dialogue.
+    public var stableAudioDuckingDB: Float = 10 {
+        didSet {
+            guard stableAudioDuckingDB != oldValue else { return }
+            updateStreams()
+        }
+    }
+
     /// Saved curves (the editor reads and writes `EQPreset`'s own store; this mirrors it for menus).
     public private(set) var customPresets: [EQPreset]
 
@@ -180,10 +197,40 @@ public final class RAVEAudioEQ {
     @discardableResult
     public func attach(to item: AVPlayerItem, player: AVPlayer? = nil,
                        onResult: (@MainActor (EQAttachResult) -> Void)? = nil) async -> EQAttachResult {
+        if shouldUseMLStream(for: item), let player, let streamSource {
+            item.audioMix = nil
+            return attachStream(to: item, player: player, source: streamSource, onResult: onResult)
+        }
         let (mix, result) = await buildAudioMix(for: item.asset, item: item)
         if let mix { item.audioMix = mix }
         guard result == .noAudioTrack, let player, let streamSource else { return result }
         return attachStream(to: item, player: player, source: streamSource, onResult: onResult)
+    }
+
+    /// Re-evaluates whether `item` should use the lookahead ML stream path or `EQAudioTap`
+    /// (for instance after toggling Stable Audio or downloading the speech model).
+    public func refreshAttachment(for item: AVPlayerItem, player: AVPlayer?) async {
+        let wantsMLStream = shouldUseMLStream(for: item)
+        let hasStream = streamPlayback(for: item) != nil
+        if wantsMLStream && !hasStream, let player, let streamSource {
+            item.audioMix = nil
+            _ = attachStream(to: item, player: player, source: streamSource)
+        } else if !wantsMLStream && hasStream {
+            // If this item has real asset tracks (non-HLS), hand it back to EQAudioTap.
+            let (mix, result) = await buildAudioMix(for: item.asset, item: item)
+            if result == .attached, let mix {
+                streamPlayback(for: item)?.stop()
+                streams.removeAll { $0.item === item }
+                item.audioMix = mix
+            }
+        }
+    }
+
+    private func shouldUseMLStream(for item: AVPlayerItem) -> Bool {
+        stableAudioEnabled
+            && !isStableAudioBypassed(for: item)
+            && stableAudioMLEnabled
+            && SpeechEnhancementModelManager.compiledModelURL() != nil
     }
 
     /// Suppresses or enables the real-time `StableAudioCompressor` for `item` (used when `item`
