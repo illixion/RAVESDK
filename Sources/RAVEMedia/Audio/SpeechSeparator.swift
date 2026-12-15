@@ -28,6 +28,19 @@
  the voice's harmonics. Without a centre (mono, stereo) the channels' mean is
  analysed and every channel is split. An LFE channel is always bed.
 
+ Four things this got wrong at first, each heard as crackling or pumping
+ under a talker over room tone (2026-12-16), each measured on speech over
+ office noise and now held by `SpeechSeparatorStreamTests`:
+ - Each 10 ms hop ramped the gain to the raw target while its envelope moved
+   only part of the way, so the next hop started lower: a gain step every hop
+   (up to ~1.3x) while the level moved. The crackle itself.
+ - Core ML pads the outputs' rows (`readMultiArrayAsFloats`): read as packed,
+   the deep filter's coefficients were scrambled and the SNR read 0 dB.
+ - The model's two frames of lookahead weren't fed (`featureLookahead`), so
+   every mask landed 20 ms late.
+ - The band mask over the deep filter's bins was blended in; it carries
+   nothing there.
+
  Runs off the audio thread (in `EQStreamEngine`'s lookahead worker or
  `MatroskaRemux` segment decode).
  */
@@ -160,6 +173,16 @@ public nonisolated final class SpeechSeparator: @unchecked Sendable {
     /// The analysis spectra of the two frames before the block, for the deep filter's taps.
     private var pastRe: [Float]
     private var pastIm: [Float]
+    /// Tests: each block's band mask [frames x 32] and SNR [frames], as the model gave them.
+    var analysisTap: ((_ erbMask: [Float], _ lsnr: [Float]) -> Void)?
+    /// Tests: each hop's gains, (speech from, speech to, bed from, bed to).
+    var hopGainTap: ((Float, Float, Float, Float) -> Void)?
+
+    /// Frames the model's convolutions look ahead (`conv_lookahead` in its metadata). The
+    /// stateful export doesn't shift its input for them as DeepFilterNet's own `pad_feat`
+    /// does, so fed frame t at row t its mask and coefficients came out for frame t - 2
+    /// (measured: the mask matched the true speech share best two frames back).
+    private static let featureLookahead = 2
 
     /// Initializes a separator from a compiled `.mlmodelc` URL.
     public init(compiledModelURL: URL) throws {
@@ -350,8 +373,11 @@ public nonisolated final class SpeechSeparator: @unchecked Sendable {
                 specRe[base + k] = realOut[k]
                 specIm[base + k] = imagOut[k]
             }
-            if t < frames {
-                extractFeatures(frameIndex: t, specRe: realOut, specIm: imagOut, featERB: featERB, featSpec: featSpec)
+            // The model looks `featureLookahead` frames ahead: its row r is the frame its
+            // features came from minus that, so row t is fed frame t + lookahead's features.
+            let row = t - Self.featureLookahead
+            if row >= 0, row < frames {
+                extractFeatures(frameIndex: row, specRe: realOut, specIm: imagOut, featERB: featERB, featSpec: featSpec)
             }
         }
 
@@ -379,7 +405,8 @@ public nonisolated final class SpeechSeparator: @unchecked Sendable {
             )
         }
 
-        // 3. Per-bin speech ratio r[t, k] in [0, 1] from mask + 5-tap DF coefs.
+        // 3. Per-bin speech ratio r[t, k] in [0, 1]: the band mask above the deep filter's
+        //    bins, the 5-tap deep filter's gain within them.
         var ratio = [Float](repeating: 0, count: frames * bins)
         let maskVals = Self.readMultiArrayAsFloats(maskArray)
         let coefsVals = Self.readMultiArrayAsFloats(coefsArray)
@@ -395,7 +422,7 @@ public nonisolated final class SpeechSeparator: @unchecked Sendable {
                     bin += 1
                 }
             }
-            // Refine lowest 96 bins with 5-tap complex deep filter magnitude (frames t-2 … t+2).
+            // The lowest 96 bins: the 5-tap complex deep filter's gain (frames t-2 … t+2).
             for k in 0 ..< Self.nbDF {
                 var dfRe: Float = 0
                 var dfIm: Float = 0
@@ -417,11 +444,14 @@ public nonisolated final class SpeechSeparator: @unchecked Sendable {
                 }
                 let origMag = hypot(specRe[specBase + k], specIm[specBase + k])
                 let dfMag = hypot(dfRe, dfIm)
-                let dfRatio = min(1, dfMag / max(origMag, 1e-7))
-                // Blend ERB mask with DF ratio in the voice fundamental band.
-                ratio[specBase + k] = max(0, min(1, 0.5 * ratio[specBase + k] + 0.5 * dfRatio))
+                // The deep filter alone: DeepFilterNet3 replaces these bins with its output, and
+                // the band mask over them is no estimate (about 0.3 whatever plays: clean speech,
+                // noise). Blended half and half with it, as this used to be, no bin under 4.8 kHz
+                // could go below ~0.15 or above ~0.65.
+                ratio[specBase + k] = min(1, dfMag / max(origMag, 1e-7))
             }
         }
+        analysisTap?(maskVals, lsnrVals)
         for i in 0 ..< 2 * bins {
             pastRe[i] = specRe[(frames - 2) * bins + i]
             pastIm[i] = specIm[(frames - 2) * bins + i]
@@ -536,8 +566,17 @@ public nonisolated final class SpeechSeparator: @unchecked Sendable {
             let wantedDuckDB = -min(max(0, bedDuckMaxDB), max(0, bedDB - (speechLevelDB + 3))) * speechActivityEnv
             let targetBedGain = pow(10, wantedDuckDB / 20)
 
-            let sgStep = (targetSpeechGain - speechGainEnv) / Float(hop)
-            let bgStep = (targetBedGain - bedGainEnv) / Float(hop)
+            // Each hop ramps from the envelopes' last value to their next one. (It used to ramp
+            // to the raw target while the envelope moved only part of the way, so the next hop
+            // started back below where this one ended: a step in gain every 10 ms whenever the
+            // level was moving, up to ~1.3x for a quiet talker, heard as crackling under speech.)
+            let nextSpeechGain = speechGainEnv
+                + (targetSpeechGain - speechGainEnv) * (targetSpeechGain < speechGainEnv ? gainAttack : gainRelease)
+            let nextBedGain = bedGainEnv
+                + (targetBedGain - bedGainEnv) * (targetBedGain < bedGainEnv ? gainAttack : gainRelease)
+            hopGainTap?(speechGainEnv, nextSpeechGain, bedGainEnv, nextBedGain)
+            let sgStep = (nextSpeechGain - speechGainEnv) / Float(hop)
+            let bgStep = (nextBedGain - bedGainEnv) / Float(hop)
             if end > writeFrom && start < writeTo {
                 var sg = speechGainEnv
                 var bg = bedGainEnv
@@ -557,8 +596,8 @@ public nonisolated final class SpeechSeparator: @unchecked Sendable {
                     }
                 }
             }
-            speechGainEnv += (targetSpeechGain - speechGainEnv) * (targetSpeechGain < speechGainEnv ? gainAttack : gainRelease)
-            bedGainEnv += (targetBedGain - bedGainEnv) * (targetBedGain < bedGainEnv ? gainAttack : gainRelease)
+            speechGainEnv = nextSpeechGain
+            bedGainEnv = nextBedGain
         }
     }
 
@@ -627,38 +666,49 @@ public nonisolated final class SpeechSeparator: @unchecked Sendable {
         if let v = outputs.featureValue(for: "h_df_out")?.multiArrayValue { Self.copyFP16ToFP32(v, into: hDF) }
     }
 
+    /// The model's state outputs, fed back as its next inputs (our own packed Float32 arrays).
     private static func copyFP16ToFP32(_ src: MLMultiArray, into dst: MLMultiArray) {
-        let count = min(src.count, dst.count)
+        let values = readMultiArrayAsFloats(src)
+        let count = min(values.count, dst.count)
         let dstPtr = dst.dataPointer.assumingMemoryBound(to: Float.self)
-        if src.dataType == .float16 {
-            #if arch(arm64)
-            let srcPtr = src.dataPointer.assumingMemoryBound(to: Float16.self)
-            for i in 0 ..< count { dstPtr[i] = Float(srcPtr[i]) }
-            #else
-            let srcPtr = src.dataPointer.assumingMemoryBound(to: UInt16.self)
-            for i in 0 ..< count { dstPtr[i] = float16BitsToFloat(srcPtr[i]) }
-            #endif
-        } else {
-            let srcPtr = src.dataPointer.assumingMemoryBound(to: Float.self)
-            dstPtr.update(from: srcPtr, count: count)
-        }
+        values.withUnsafeBufferPointer { dstPtr.update(from: $0.baseAddress!, count: count) }
     }
 
-    private static func readMultiArrayAsFloats(_ src: MLMultiArray) -> [Float] {
-        let count = src.count
+    /// `src`'s elements in row-major order of its shape, following its strides. Core ML pads
+    /// an output's rows on the Neural Engine: `coefs` [1,100,96,10] comes with its last
+    /// dimension 32 apart and `lsnr` [1,100,1] with each value 32 apart. Read as packed, the
+    /// deep filter's coefficients were scrambled (random gains under the voice, heard as
+    /// crackle) and every frame's SNR but the first read as 0 dB.
+    static func readMultiArrayAsFloats(_ src: MLMultiArray) -> [Float] {
+        let shape = src.shape.map(\.intValue)
+        let strides = src.strides.map(\.intValue)
+        let count = shape.reduce(1, *)
         var out = [Float](repeating: 0, count: count)
-        if src.dataType == .float16 {
-            #if arch(arm64)
-            let ptr = src.dataPointer.assumingMemoryBound(to: Float16.self)
-            for i in 0 ..< count { out[i] = Float(ptr[i]) }
-            #else
-            let ptr = src.dataPointer.assumingMemoryBound(to: UInt16.self)
-            for i in 0 ..< count { out[i] = float16BitsToFloat(ptr[i]) }
-            #endif
-        } else {
-            let ptr = src.dataPointer.assumingMemoryBound(to: Float.self)
-            out.withUnsafeMutableBufferPointer { dst in
-                dst.baseAddress?.update(from: ptr, count: count)
+        guard count > 0 else { return out }
+        let rank = shape.count
+        let half = src.dataType == .float16
+        let raw = UnsafeRawPointer(src.dataPointer)
+        var index = [Int](repeating: 0, count: rank)
+        var offset = 0
+        for i in 0 ..< count {
+            if half {
+                #if arch(arm64)
+                out[i] = Float(raw.load(fromByteOffset: offset * 2, as: Float16.self))
+                #else
+                out[i] = float16BitsToFloat(raw.load(fromByteOffset: offset * 2, as: UInt16.self))
+                #endif
+            } else {
+                out[i] = raw.load(fromByteOffset: offset * 4, as: Float.self)
+            }
+            // Next index, last dimension fastest.
+            var d = rank - 1
+            while d >= 0 {
+                index[d] += 1
+                offset += strides[d]
+                if index[d] < shape[d] { break }
+                offset -= strides[d] * shape[d]
+                index[d] = 0
+                d -= 1
             }
         }
         return out

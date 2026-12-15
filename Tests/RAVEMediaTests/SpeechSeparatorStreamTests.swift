@@ -1,4 +1,6 @@
+import Accelerate
 import AVFoundation
+import CoreML
 import Foundation
 import Testing
 @testable import RAVEMedia
@@ -120,4 +122,85 @@ struct SpeechSeparatorStreamTests {
         let dip = Self.worstDip(input, output, channel: 0, from: 48_000)
         #expect(dip > 0.3, "left channel dips to \(dip) of its level")
     }
+    /// Core ML pads an output's rows on the Neural Engine (`coefs` [1,100,96,10] came with its
+    /// last dimension 32 apart, `lsnr` [1,100,1] each value 32 apart). Reading them as packed
+    /// scrambled the deep filter and zeroed the SNR.
+    @Test func paddedOutputsAreReadInOrder() throws {
+        let shape = [2, 3, 2], strides = [96, 32, 1]
+        let storage = UnsafeMutablePointer<Float16>.allocate(capacity: 192)
+        storage.initialize(repeating: -1, count: 192)
+        for a in 0 ..< 2 { for b in 0 ..< 3 { for c in 0 ..< 2 {
+            storage[a * 96 + b * 32 + c] = Float16(a * 100 + b * 10 + c)
+        } } }
+        let array = try MLMultiArray(dataPointer: storage, shape: shape.map { NSNumber(value: $0) }, dataType: .float16,
+                                     strides: strides.map { NSNumber(value: $0) }) { $0.deallocate() }
+        #expect(SpeechSeparator.readMultiArrayAsFloats(array) == [0, 1, 10, 11, 20, 21, 100, 101, 110, 111, 120, 121])
+    }
+
+    /// Each hop's gains start where the last hop's ended. They used to ramp to the raw target
+    /// while the envelope moved part of the way, so every hop began with a step back: a click
+    /// every 10 ms while the level moved, heard as crackling under a talker.
+    @Test func gainsRampWithoutSteps() throws {
+        guard let url = Self.modelURL else { return }
+        let separator = try SpeechSeparator(compiledModelURL: url)
+        var hops: [(Float, Float, Float, Float)] = []
+        separator.hopGainTap = { hops.append(($0, $1, $2, $3)) }
+        var audio = Self.scene(seconds: 4)
+        try separator.processPlanar(&audio, roles: SpeechSeparator.ChannelRoles(layout: Self.layout51, channelCount: 6))
+        #expect(hops.count > 300)
+        var moved: Float = 0, worstStep: Float = 0
+        for (previous, hop) in zip(hops, hops.dropFirst()) {
+            worstStep = max(worstStep, abs(hop.0 - previous.1), abs(hop.2 - previous.3))
+            moved = max(moved, abs(hop.1 - hop.0))
+        }
+        #expect(moved > 0.001, "the speech gain never moved, so this checked nothing")
+        #expect(worstStep < 1e-6)
+    }
+
+    /// The model's SNR is read for every frame (padded rows read as packed gave frame 0's
+    /// value and zeros), and its band mask lines up with the frame it was fed: talking frames
+    /// get a higher mask in the bands above the deep filter than silent ones, best at no shift
+    /// (its convolutions look two frames ahead, which the stateful export doesn't feed itself).
+    @Test func snrAndMaskFollowTheVoice() throws {
+        guard let url = Self.modelURL else { return }
+        let separator = try SpeechSeparator(compiledModelURL: url)
+        var masks: [Float] = [], snrs: [Float] = []
+        separator.analysisTap = { masks += $0; snrs += $1 }
+        let seconds = 6.0
+        var audio = Self.scene(seconds: seconds)
+        try separator.processPlanar(&audio, roles: SpeechSeparator.ChannelRoles(layout: Self.layout51, channelCount: 6))
+        let frames = min(snrs.count, Int(seconds * 100))
+        // The scene talks in 4 of every 6 seconds, in syllables 6 a second.
+        func talking(_ t: Int) -> Double {
+            let time = Double(t) * 0.01
+            return Int(time / 2.0) % 3 != 2 ? max(0, sin(2 * .pi * 3.0 * time)) : 0
+        }
+        var talkingSNR: [Float] = [], silentSNR: [Float] = []
+        for t in 100 ..< frames {
+            if talking(t) > 0.5 { talkingSNR.append(snrs[t]) } else if Int(Double(t) * 0.01 / 2.0) % 3 == 2 { silentSNR.append(snrs[t]) }
+        }
+        let meanTalking = talkingSNR.reduce(0, +) / Float(max(1, talkingSNR.count))
+        let meanSilent = silentSNR.reduce(0, +) / Float(max(1, silentSNR.count))
+        #expect(meanTalking > meanSilent + 6, "SNR \(meanTalking) dB talking, \(meanSilent) dB not")
+        #expect(talkingSNR.filter { $0 == 0 }.count < talkingSNR.count / 10)
+
+        func correlation(shift: Int) -> Double {
+            var xs: [Double] = [], ys: [Double] = []
+            for t in 100 ..< frames - 4 {
+                var m = 0.0
+                for b in 21 ..< 32 { m += Double(masks[t * 32 + b]) }
+                xs.append(m); ys.append(talking(t + shift))
+            }
+            let n = Double(xs.count), mx = xs.reduce(0, +) / n, my = ys.reduce(0, +) / n
+            var sxy = 0.0, sxx = 0.0, syy = 0.0
+            for (x, y) in zip(xs, ys) { sxy += (x - mx) * (y - my); sxx += (x - mx) * (x - mx); syy += (y - my) * (y - my) }
+            return sxy / max(1e-12, (sxx * syy).squareRoot())
+        }
+        let byShift = (-3 ... 3).map { ($0, correlation(shift: $0)) }
+        let best = byShift.max { $0.1 < $1.1 }!
+        #expect(best.1 > 0.3, "mask doesn't follow the voice: \(byShift)")
+        #expect(abs(best.0) <= 1, "mask is \(best.0) frames off: \(byShift)")
+    }
 }
+
+
