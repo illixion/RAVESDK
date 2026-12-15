@@ -403,8 +403,29 @@ nonisolated final class EQStreamEngine: @unchecked Sendable {
         let makeReader = makeReader
         let mlConfigLock = mlConfigLock
         readerTask = Task.detached(priority: .userInitiated) { [weak self, shared] in
-            var separator: SpeechSeparator?
-            var separatorURL: URL?
+            // Stable Audio's speech separation: one continuous stream over the reader's chunks.
+            var stage: SpeechSeparationStage?
+            var stageFailed = false
+            func deliver(_ chunks: [EQStreamChunk]) {
+                guard let self, !chunks.isEmpty else { return }
+                self.queue.async {
+                    guard self.shared.withLock({ $0.generation == generation }) else { return }
+                    for chunk in chunks {
+                        self.pending.append(chunk)
+                        let end = chunk.time + Double(chunk.buffer.frameLength) / chunk.buffer.format.sampleRate
+                        self.pendingEnd = max(self.pendingEnd ?? end, end)
+                    }
+                }
+            }
+            /// Everything `stage` still holds, separated (or as it came, if the model fails).
+            func flushStage() {
+                guard let current = stage else { return }
+                stage = nil
+                do { deliver(try current.finish()) } catch let error as SpeechSeparationStage.StageError {
+                    deliver(error.partial)
+                    stageFailed = true
+                } catch {}
+            }
             do {
                 guard let reader = try await makeReader(time) else {
                     // Not a stream the host reads (a file with no audio at all): nothing to equalise.
@@ -416,7 +437,8 @@ nonisolated final class EQStreamEngine: @unchecked Sendable {
                         try await Task.sleep(for: .milliseconds(50))
                     }
                     guard shared.withLock({ $0.generation == generation && $0.running }) else { return }
-                    guard var chunk = try await reader() else {
+                    guard let chunk = try await reader() else {
+                        flushStage()
                         self?.queue.async {
                             guard let self, self.shared.withLock({ $0.generation == generation }) else { return }
                             self.readerDone = true
@@ -424,27 +446,31 @@ nonisolated final class EQStreamEngine: @unchecked Sendable {
                         return
                     }
                     let cfg = mlConfigLock.withLock { $0 }
-                    if cfg.enabled, let modelURL = cfg.modelURL {
-                        if separator == nil || separatorURL != modelURL {
-                            separator = try? SpeechSeparator(compiledModelURL: modelURL)
-                            separatorURL = modelURL
-                        }
-                        if let separator {
-                            do {
-                                try separator.processBuffer(chunk.buffer, bedDuckMaxDB: cfg.bedDuckMaxDB)
-                                chunk.mlProcessed = true
-                            } catch {
-                                // Fall back to unaltered chunk (compressor handles it if enabled).
-                            }
-                        }
+                    guard cfg.enabled, let modelURL = cfg.modelURL, !stageFailed else {
+                        flushStage()
+                        deliver([chunk])
+                        continue
                     }
-                    guard let self else { return }
-                    let finalChunk = chunk
-                    self.queue.async {
-                        guard self.shared.withLock({ $0.generation == generation }) else { return }
-                        self.pending.append(finalChunk)
-                        let end = finalChunk.time + Double(finalChunk.buffer.frameLength) / finalChunk.buffer.format.sampleRate
-                        self.pendingEnd = max(self.pendingEnd ?? end, end)
+                    if stage?.modelURL != modelURL {
+                        flushStage()
+                        stage = try? SpeechSeparationStage(modelURL: modelURL)
+                        if stage == nil { stageFailed = true }
+                    }
+                    guard let current = stage else {
+                        deliver([chunk])
+                        continue
+                    }
+                    do {
+                        deliver(try current.process(chunk, bedDuckMaxDB: cfg.bedDuckMaxDB))
+                    } catch let error as SpeechSeparationStage.StageError {
+                        // The model failed: what it held comes back unprocessed; the
+                        // compressor takes over from here if it's on.
+                        deliver(error.partial)
+                        stage = nil
+                        stageFailed = true
+                    } catch {
+                        stage = nil
+                        stageFailed = true
                     }
                 }
             } catch is CancellationError {

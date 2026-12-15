@@ -1,0 +1,123 @@
+import AVFoundation
+import Foundation
+import Testing
+@testable import RAVEMedia
+
+/// The separator as a stream: pieces of any size give the same audio as the whole, and in
+/// 5.1 the ambience in the other channels is left alone. Needs the model; skipped without it
+/// (`build/tmp-dfn3/compiled/…`, or the installed one).
+@Suite("SpeechSeparator stream")
+struct SpeechSeparatorStreamTests {
+    static var modelURL: URL? {
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "build/tmp-dfn3/compiled/DeepFilterNet3-Stream-T100-fp16.mlmodelc")
+        return FileManager.default.fileExists(atPath: fixture.path) ? fixture : SpeechEnhancementModelManager.compiledModelURL()
+    }
+
+    static let layout51 = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_MPEG_5_1_A)! // L R C LFE Ls Rs
+
+    /// 5.1: a voiced talker with pauses in C, office-like noise in every channel.
+    static func scene(seconds: Double) -> [[Float]] {
+        let n = Int(seconds * 48_000)
+        var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func noise() -> Float {
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Float(Int64(bitPattern: seed) >> 11) / Float(1 << 52)
+        }
+        var out = Array(repeating: [Float](repeating: 0, count: n), count: 6)
+        var lowpass = [Float](repeating: 0, count: 6)
+        var phase = 0.0
+        for i in 0 ..< n {
+            let t = Double(i) / 48_000
+            let syllables = max(0, sin(2 * .pi * 3.0 * t))
+            let talking = Int(t / 2.0) % 3 != 2 ? 1.0 : 0.0
+            phase += 2 * .pi * (140 + 25 * sin(2 * .pi * 0.7 * t)) / 48_000
+            var voiced = 0.0
+            for h in 1 ... 20 { voiced += sin(Double(h) * phase) / Double(h) }
+            let voice = Float(0.06 * voiced * syllables * talking)
+            for c in 0 ..< 6 {
+                lowpass[c] += (noise() - lowpass[c]) * 0.15
+                out[c][i] = lowpass[c] * 0.02 + (c == 2 ? voice : 0)
+            }
+        }
+        return out
+    }
+
+    /// The smallest output/input RMS ratio over 2.5 ms windows of channel `c`.
+    static func worstDip(_ x: [[Float]], _ y: [[Float]], channel c: Int, from: Int) -> Double {
+        let w = 120
+        var worst = Double.infinity
+        var i = from
+        while i + w <= min(x[c].count, y[c].count) {
+            var sx = 0.0, sy = 0.0
+            for k in i ..< i + w { sx += Double(x[c][k] * x[c][k]); sy += Double(y[c][k] * y[c][k]) }
+            worst = min(worst, (sy / max(sx, 1e-20)).squareRoot())
+            i += w
+        }
+        return worst
+    }
+
+    @Test func rolesComeFromTheLayout() {
+        let roles = SpeechSeparator.ChannelRoles(layout: Self.layout51, channelCount: 6)
+        #expect(roles == SpeechSeparator.ChannelRoles(center: 2, lfe: 3))
+        let stereo = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_Stereo)!
+        #expect(SpeechSeparator.ChannelRoles(layout: stereo, channelCount: 2) == SpeechSeparator.ChannelRoles())
+        #expect(SpeechSeparator.ChannelRoles.alac(channelCount: 6) == SpeechSeparator.ChannelRoles(center: 0, lfe: 5))
+        #expect(SpeechSeparator.ChannelRoles.alac(channelCount: 8) == SpeechSeparator.ChannelRoles(center: 0, lfe: 7))
+    }
+
+    /// AC-3 5.1 arrives as one 1536-frame buffer per packet. Pushed through the stream piece
+    /// by piece, the output matches processing the whole, with no gap where pieces meet
+    /// (each piece used to fade in from silence: -42 dB dips 31 times a second).
+    @Test func packetSizedPiecesMatchTheWhole() throws {
+        guard let url = Self.modelURL else { return }
+        let input = Self.scene(seconds: 5)
+        let roles = SpeechSeparator.ChannelRoles(layout: Self.layout51, channelCount: 6)
+
+        var whole = input
+        try SpeechSeparator(compiledModelURL: url).processPlanar(&whole, roles: roles)
+
+        let separator = try SpeechSeparator(compiledModelURL: url)
+        separator.begin(channelCount: 6, roles: roles)
+        var streamed = Array(repeating: [Float](), count: 6)
+        var start = 0
+        while start < input[0].count {
+            let end = min(start + 1536, input[0].count)
+            let out = try separator.push(input.map { Array($0[start ..< end]) })
+            for c in 0 ..< 6 { streamed[c] += out[c] }
+            start = end
+        }
+        let tail = try separator.finish()
+        for c in 0 ..< 6 { streamed[c] += tail[c] }
+
+        #expect(streamed[0].count == input[0].count)
+        var maxDiff: Float = 0
+        for c in 0 ..< 6 {
+            for i in 0 ..< input[c].count { maxDiff = max(maxDiff, abs(streamed[c][i] - whole[c][i])) }
+        }
+        #expect(maxDiff < 1e-4)
+        let dip = Self.worstDip(input, streamed, channel: 0, from: 48_000)
+        #expect(dip > 0.3, "left channel dips to \(dip) of its level")
+    }
+
+    /// In 5.1 only the centre is split: the ambience in L, R and the surrounds gets the bed's
+    /// smooth gain, never the voice's spectral mask.
+    @Test func surroundAmbienceIsNotMasked() throws {
+        guard let url = Self.modelURL else { return }
+        let input = Self.scene(seconds: 4)
+        var output = input
+        try SpeechSeparator(compiledModelURL: url)
+            .processPlanar(&output, roles: SpeechSeparator.ChannelRoles(layout: Self.layout51, channelCount: 6))
+        for c in [0, 1, 4, 5] {
+            // One gain for every channel but the centre, sample by sample.
+            for i in stride(from: 48_000, to: input[c].count, by: 997) where abs(input[c][i]) > 1e-3 {
+                let gain = output[c][i] / input[c][i]
+                let reference = output[0][i] / input[0][i]
+                if abs(input[0][i]) > 1e-3 { #expect(abs(gain - reference) < 1e-3) }
+            }
+        }
+        let dip = Self.worstDip(input, output, channel: 0, from: 48_000)
+        #expect(dip > 0.3, "left channel dips to \(dip) of its level")
+    }
+}
