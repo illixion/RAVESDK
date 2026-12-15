@@ -198,6 +198,7 @@ public final class EQStreamPlayback {
         let active = eq.stableAudioEnabled && !stableAudioBypassed
         let modelURL = (active && eq.stableAudioMLEnabled) ? SpeechEnhancementModelManager.compiledModelURL() : nil
         engine.setMLSpeechConfig(enabled: modelURL != nil, bedDuckMaxDB: eq.stableAudioDuckingDB, modelURL: modelURL)
+        if let modelURL { SpeechSeparatorPool.shared.prewarm(modelURL) }
         // Wideband compressor remains as fallback for chunks not processed by SpeechSeparator.
         compressor.setEnabled(active && modelURL == nil)
     }

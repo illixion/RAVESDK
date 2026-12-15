@@ -33,9 +33,14 @@ nonisolated final class SpeechSeparationStage {
 
     private static let maxGap = 0.1
 
+    /// Takes a warm separator from the pool (blocking while the model loads, the first time).
     init(modelURL: URL) throws {
         self.modelURL = modelURL
-        separator = try SpeechSeparator(compiledModelURL: modelURL)
+        separator = try SpeechSeparatorPool.shared.checkOut(modelURL)
+    }
+
+    deinit {
+        SpeechSeparatorPool.shared.checkIn(separator, modelURL: modelURL)
     }
 
     /// Takes the reader's next chunk and returns the separated audio now finished.

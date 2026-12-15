@@ -201,6 +201,18 @@ struct SpeechSeparatorStreamTests {
         #expect(best.1 > 0.3, "mask doesn't follow the voice: \(byShift)")
         #expect(abs(best.0) <= 1, "mask is \(best.0) frames off: \(byShift)")
     }
+    /// A separator given back is handed out again warm, not loaded anew (the first load on a
+    /// Vision Pro took 28.6 s).
+    @Test func thePoolHandsOutWarmSeparators() throws {
+        guard let url = Self.modelURL else { return }
+        let pool = SpeechSeparatorPool()
+        let first = try pool.checkOut(url)
+        pool.checkIn(first, modelURL: url)
+        let again = try pool.checkOut(url)
+        #expect(again === first)
+        #expect(!pool.isLoading)
+        pool.checkIn(again, modelURL: url)
+    }
 }
 
 
