@@ -330,6 +330,28 @@ public struct RAVEPageFind: Codable, Sendable, Equatable {
     public var snippets: [String]
 }
 
+/// A picture on the page (`RAVEPageDriver.images`).
+public struct RAVEPageImage: Codable, Sendable, Equatable {
+    /// Absolute URL, as the page resolved it (`currentSrc` for a `srcset`).
+    public var src: String
+    /// Its alt text or title (for a share image, the page's title).
+    public var alt: String
+    /// Natural pixel size; 0 for a share image, which is not loaded.
+    public var width: Int
+    public var height: Int
+    /// Size on the page in CSS pixels; 0 for a share image.
+    public var shownWidth: Int
+    public var shownHeight: Int
+    /// `img` or `meta` (the page's `og:image` / `twitter:image`).
+    public var source: String
+}
+
+public struct RAVEPageImages: Codable, Sendable, Equatable {
+    public var images: [RAVEPageImage]
+    /// How many qualified before `limit`.
+    public var total: Int
+}
+
 public struct RAVEPageOverlays: Codable, Sendable, Equatable {
     /// What was hidden, as `tag.class "text…"`.
     public var hidden: [String]

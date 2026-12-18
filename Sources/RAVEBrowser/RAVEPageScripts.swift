@@ -345,6 +345,46 @@ enum RAVEPageScripts {
         return JSON.stringify({ count: hits.length, index: pick, snippets });
         """#
 
+    /// Arguments: `limit`, `minSide`, `schemes` (URL schemes to keep, without
+    /// the colon). The page's pictures that have loaded at a useful size,
+    /// largest on screen first, then the page's declared share image
+    /// (`og:image`, `twitter:image`) whose size is not known.
+    static let images = prelude + #"""
+        const keep = new Set(schemes.map(s => s.toLowerCase()));
+        const ok = src => { try { return keep.has(new URL(src, location.href).protocol.replace(':', '')); } catch (e) { return false; } };
+        const abs = src => new URL(src, location.href).href;
+        const seen = new Set(), out = [];
+        const all = [];
+        const walk = root => {
+            for (const img of root.querySelectorAll('img')) all.push(img);
+            for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+        };
+        walk(document);
+        for (const img of all) {
+            const src = img.currentSrc || img.src;
+            if (!src || !ok(src) || !img.complete) continue;
+            const w = img.naturalWidth, h = img.naturalHeight;
+            if (w < minSide || h < minSide) continue;
+            const href = abs(src);
+            if (seen.has(href)) continue;
+            seen.add(href);
+            const r = img.getBoundingClientRect();
+            out.push({ src: href, alt: clean(img.alt || img.title, 160), width: w, height: h,
+                       shownWidth: Math.round(r.width), shownHeight: Math.round(r.height), source: 'img' });
+        }
+        out.sort((a, b) => b.shownWidth * b.shownHeight - a.shownWidth * a.shownHeight);
+        for (const sel of ['meta[property="og:image"]', 'meta[name="twitter:image"]', 'meta[property="twitter:image"]']) {
+            const m = document.querySelector(sel);
+            const src = m && m.content;
+            if (!src || !ok(src)) continue;
+            const href = abs(src);
+            if (seen.has(href)) continue;
+            seen.add(href);
+            out.push({ src: href, alt: clean(document.title, 160), width: 0, height: 0, shownWidth: 0, shownHeight: 0, source: 'meta' });
+        }
+        return JSON.stringify({ images: out.slice(0, limit), total: out.length });
+        """#
+
     /// No arguments. Hides modal-looking layers and undoes scroll locks.
     /// A heuristic, and the reason it hides rather than removes: a false
     /// positive is one `display` away from coming back.

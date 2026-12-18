@@ -192,6 +192,15 @@ public final class RAVEPageDriver {
         return list
     }
 
+    /// The pictures the page shows at a useful size (both sides at least
+    /// `minSide` natural pixels), largest on screen first, then its share
+    /// image. A driver-owned read like `read`, so it runs whatever the
+    /// `scripting` policy: it returns addresses and never touches the page.
+    public func images(limit: Int = 20, minSide: Int = 160,
+                       schemes: [String] = ["https", "http"]) async throws -> RAVEPageImages {
+        try await run(RAVEPageScripts.images, ["limit": limit, "minSide": minSide, "schemes": schemes])
+    }
+
     public func find(_ text: String, index: Int = 0) async throws -> RAVEPageFind {
         try await run(RAVEPageScripts.find, ["text": text, "index": index])
     }

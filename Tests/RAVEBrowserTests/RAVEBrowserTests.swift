@@ -62,6 +62,7 @@ import WebKit
         ("read", RAVEPageScripts.read, ["mode", "maxCharacters"]),
         ("hasReadability", RAVEPageScripts.hasReadability, []),
         ("quiet", RAVEPageScripts.quiet, ["quietMs", "maxMs"]),
+        ("images", RAVEPageScripts.images, ["limit", "minSide", "schemes"]),
     ]
 
     @Test(arguments: scripts.map(\.0))
@@ -128,6 +129,31 @@ import WebKit
 
         let everything = try await driver.elements(scope: .page)
         #expect(everything.elements.map(\.name).contains("Far below"))
+    }
+
+    @Test func listsLoadedPicturesLargestFirstThenTheShareImage() async throws {
+        // Data URLs, so nothing touches the network: a 300x200 and a 400x400 SVG, a 20x20 icon.
+        func svg(_ w: Int, _ h: Int) -> String {
+            "data:image/svg+xml;base64," + Data("<svg xmlns='http://www.w3.org/2000/svg' width='\(w)' height='\(h)'/>".utf8)
+                .base64EncodedString()
+        }
+        try await driver.load(html: """
+            <!doctype html><html><head><title>Pics</title>
+            <meta property="og:image" content="https://example.com/share.jpg"></head><body>
+            <img alt="small one" src="\(svg(300, 200))" style="width:150px">
+            <img alt="big one" src="\(svg(400, 400))">
+            <img alt="icon" src="\(svg(20, 20))">
+            <img alt="again" src="\(svg(400, 400))">
+            </body></html>
+            """, baseURL: URL(string: "https://example.com/post"))
+        try await Task.sleep(for: .milliseconds(200))
+        let list = try await driver.images(schemes: ["data", "https"])
+        #expect(list.images.map(\.alt) == ["big one", "small one", "Pics"])
+        #expect(list.images.first?.width == 400)
+        #expect(list.images.last?.src == "https://example.com/share.jpg")
+        #expect(list.images.last?.source == "meta")
+        // The default keeps only web addresses.
+        #expect(try await driver.images().images.map(\.source) == ["meta"])
     }
 
     @Test func clicksAndTypesByRef() async throws {
