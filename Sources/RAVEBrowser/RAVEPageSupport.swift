@@ -263,6 +263,22 @@ public final class RAVEPageSupport: RAVEPageFeature, RAVEPageEventHandler {
     /// bounded amount.
     static let script = #"""
         (() => {
+            // Leave bot-challenge iframes/pages and about: subframes untouched
+            // so anti-bot probes see native console/fetch/XHR identity and no
+            // injected globals.
+            const _h = String(location.hostname || '').toLowerCase();
+            const _p = String(location.pathname || '').toLowerCase();
+            if (
+                (window !== window.top && location.protocol === 'about:') ||
+                _h === 'challenges.cloudflare.com' ||
+                _h.endsWith('.challenges.cloudflare.com') ||
+                _h === 'hcaptcha.com' ||
+                _h.endsWith('.hcaptcha.com') ||
+                _h === 'geo.captcha-delivery.com' ||
+                _h === 'captcha.awswaf.com' ||
+                ((_h === 'www.google.com' || _h === 'google.com' || _h === 'www.recaptcha.net' || _h === 'recaptcha.net') && _p.startsWith('/recaptcha/')) ||
+                _p.startsWith('/cdn-cgi/challenge-platform/')
+            ) return;
             if (window.__raveSupport) return;
             window.__raveSupport = true;
             const handlers = window.webkit && window.webkit.messageHandlers;

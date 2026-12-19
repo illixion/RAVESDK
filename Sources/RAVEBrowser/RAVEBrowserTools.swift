@@ -561,12 +561,13 @@ public enum RAVEBrowserTools {
                 return TabsReply(tabs: host.tabs())
             },
             .command(o.name("tabOpen"),
-                     "Open a tab, at `url` or blank, and make it the one the other tools act on (unless background). profile "
-                     + "shared (default) is the person's: logged in where they are. throwaway is a new, empty profile that "
-                     + "keeps nothing; pass its name back to open more tabs in it.",
+                     "Open a tab, at `url` or blank, and make it the one the other tools act on (unless background). "
+                     + "Defaults to a disposable profile (empty, keeps nothing; isolated per agent session through raven-mcp). "
+                     + "throwaway creates a new disposable profile; pass its name back to open more tabs in it. "
+                     + "shared is the person's logged-in profile.",
                      parameters: [
                         .string("url", "an absolute URL"),
-                        .string("profile", "shared, throwaway, or a throwaway profile's name", default: "shared"),
+                        .string("profile", "throwaway (or omitted for the session's disposable profile), shared, or a disposable profile's name"),
                         .boolean("background", "open it without making it the active tab", default: false),
                      ], timeout: .seconds(110)) { [weak host] arguments in
                 guard let host else { throw DebugError.unavailable("the browser is gone") }

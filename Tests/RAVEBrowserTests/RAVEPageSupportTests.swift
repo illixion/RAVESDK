@@ -254,5 +254,59 @@ final class FixtureSchemeHandler: NSObject, WKURLSchemeHandler {
             #expect(navigation.responds(to: NSSelectorFromString(selector)), "\(selector)")
         }
     }
+
+    @Test func skipsWrappingOnBotChallengeOriginsAndPaths() async throws {
+        let fixture = Fixture()
+        defer { fixture.close() }
+        let driver = try #require(fixture.tab.driver(scripting: .always))
+        let probe = """
+            return {
+              flag: window.__raveSupport === true,
+              log: /\\[native code\\]/.test(Function.prototype.toString.call(console.log)),
+              warn: /\\[native code\\]/.test(Function.prototype.toString.call(console.warn)),
+              error: /\\[native code\\]/.test(Function.prototype.toString.call(console.error)),
+              fetch: /\\[native code\\]/.test(Function.prototype.toString.call(window.fetch)),
+              xhr: /\\[native code\\]/.test(Function.prototype.toString.call(XMLHttpRequest.prototype.open))
+            };
+            """
+
+        try await driver.load(html: "<!doctype html><title>CF</title>", baseURL: URL(string: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/"))
+        let cf = try await driver.evaluate(probe).json ?? ""
+        #expect(cf.contains(#""flag":false"#))
+        #expect(cf.contains(#""log":true"#))
+        #expect(cf.contains(#""warn":true"#))
+        #expect(cf.contains(#""error":true"#))
+        #expect(cf.contains(#""fetch":true"#))
+        #expect(cf.contains(#""xhr":true"#))
+
+        try await driver.load(html: "<!doctype html><title>Path</title>", baseURL: URL(string: "https://example.test/cdn-cgi/challenge-platform/v1"))
+        let path = try await driver.evaluate(probe).json ?? ""
+        #expect(path.contains(#""flag":false"#))
+        #expect(path.contains(#""log":true"#))
+
+        try await driver.load(html: "<!doctype html><title>Normal</title>", baseURL: URL(string: "https://example.test/page"))
+        let normal = try await driver.evaluate(probe).json ?? ""
+        #expect(normal.contains(#""flag":true"#))
+
+        let blankFrame = try await driver.evaluate("""
+            const f = document.createElement('iframe');
+            document.documentElement.appendChild(f);
+            const w = f.contentWindow;
+            const r = {
+              flag: w.__raveSupport === true,
+              log: /\\[native code\\]/.test(Function.prototype.toString.call(w.console.log)),
+              error: /\\[native code\\]/.test(Function.prototype.toString.call(w.console.error)),
+              fetch: /\\[native code\\]/.test(Function.prototype.toString.call(w.fetch)),
+              xhr: /\\[native code\\]/.test(Function.prototype.toString.call(w.XMLHttpRequest.prototype.open))
+            };
+            f.remove();
+            return r;
+            """).json ?? ""
+        #expect(blankFrame.contains(#""flag":false"#))
+        #expect(blankFrame.contains(#""log":true"#))
+        #expect(blankFrame.contains(#""error":true"#))
+        #expect(blankFrame.contains(#""fetch":true"#))
+        #expect(blankFrame.contains(#""xhr":true"#))
+    }
 }
 #endif
