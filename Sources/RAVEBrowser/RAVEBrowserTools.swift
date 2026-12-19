@@ -642,10 +642,25 @@ public enum RAVEBrowserTools {
         }
         var events = support?.events(after: mark).map { "\($0.kind): \($0.text)" } ?? []
         if let problem = loadProblem?() { events.append("loadFailed: \(problem)") }
+        var finalOutput = output
         if let navigatedTarget, let hook = navigatedTarget.onDidNavigate {
-            events.append(contentsOf: await hook(navigatedTarget.driver))
+            let navEvents = await hook(navigatedTarget.driver)
+            events.append(contentsOf: navEvents)
+            // When the hook waited for the page to change (e.g. a human passing
+            // a bot wall), refresh the returned page metadata so the caller sees
+            // the landed page rather than the stale pre-wait interstitial.
+            if !navEvents.isEmpty, let refreshed = try? await navigatedTarget.driver.info() {
+                if let replaced = refreshed as? Output {
+                    finalOutput = replaced
+                } else if var action = output as? RAVEPageAction {
+                    action.info = refreshed
+                    if let replaced = action as? Output {
+                        finalOutput = replaced
+                    }
+                }
+            }
         }
-        return WithEvents(value: output, events: events)
+        return WithEvents(value: finalOutput, events: events)
     }
 
     /// A driver error as one that tells a model what to do next, for a host's
