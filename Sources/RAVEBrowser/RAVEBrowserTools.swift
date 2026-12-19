@@ -44,14 +44,20 @@ public enum RAVEBrowserTools {
         /// The tab's pop-up guard, for the `popups` tool. Nil where the host
         /// has none, and the tool then says so.
         public var popups: RAVEPopupGuard?
+        /// Called after a `navigate`, `click`, `type`, or `keys` command finishes.
+        /// Hosts can inspect the landed page (for example Raven for Mac's Pinocchio
+        /// bot-wall detector) and return extra event lines to include in the reply.
+        public var onDidNavigate: (@MainActor (RAVEPageDriver) async -> [String])?
 
         public init(driver: RAVEPageDriver, support: RAVEPageSupport? = nil,
                     loadProblem: (@MainActor () -> String?)? = nil,
-                    popups: RAVEPopupGuard? = nil) {
+                    popups: RAVEPopupGuard? = nil,
+                    onDidNavigate: (@MainActor (RAVEPageDriver) async -> [String])? = nil) {
             self.driver = driver
             self.support = support
             self.loadProblem = loadProblem
             self.popups = popups
+            self.onDidNavigate = onDidNavigate
         }
     }
 
@@ -119,8 +125,8 @@ public enum RAVEBrowserTools {
                         .boolean("back", "go back instead"),
                         .boolean("forward", "go forward instead"),
                         .boolean("reload", "reload instead"),
-                     ] + context, timeout: .seconds(60)) { arguments in
-                try await act(arguments, resolve) { target in
+                     ] + context, timeout: .seconds(110)) { arguments in
+                try await act(arguments, resolve, afterNavigate: true) { target in
                     let driver = target.driver
                     if let url = arguments.string("url") {
                         guard let target = URL(string: url), let scheme = target.scheme?.lowercased(),
@@ -201,8 +207,8 @@ public enum RAVEBrowserTools {
                         .string("button", "which button", default: "left", choices: ["left", "middle", "right"]),
                         .integer("count", "2 for a double click", default: 1, range: 1...3),
                         .string("modifiers", "keys held, joined by +: shift, control, option, command"),
-                     ] + context, timeout: .seconds(60)) { arguments in
-                try await act(arguments, resolve) { target in
+                     ] + context, timeout: .seconds(110)) { arguments in
+                try await act(arguments, resolve, afterNavigate: true) { target in
                     let button = RAVEPageDriver.MouseButton(rawValue: arguments.string("button") ?? "left") ?? .left
                     let count = arguments.int("count") ?? 1
                     let modifiers = try modifierArgument(arguments)
@@ -224,8 +230,8 @@ public enum RAVEBrowserTools {
                         .string("text", "what to type", required: true),
                         .boolean("append", "add to the field's text instead of replacing it", default: false),
                         .boolean("submit", "press Enter afterwards", default: false),
-                     ] + context, timeout: .seconds(60)) { arguments in
-                try await act(arguments, resolve) { target in
+                     ] + context, timeout: .seconds(110)) { arguments in
+                try await act(arguments, resolve, afterNavigate: true) { target in
                     try await target.driver.type(ref: try arguments.requireInt("ref"), text: try arguments.requireString("text"),
                                                  append: arguments.bool("append") == true,
                                                  submit: arguments.bool("submit") == true)
@@ -238,8 +244,8 @@ public enum RAVEBrowserTools {
                      parameters: [
                         .string("keys", "the presses", required: true),
                         .integer("ref", "element to focus first", range: 1...1_000_000),
-                     ] + context, timeout: .seconds(60)) { arguments in
-                try await act(arguments, resolve) { target in
+                     ] + context, timeout: .seconds(110)) { arguments in
+                try await act(arguments, resolve, afterNavigate: true) { target in
                     try await target.driver.press(keys: try arguments.requireString("keys"), ref: arguments.int("ref"))
                 }
             },
@@ -562,7 +568,7 @@ public enum RAVEBrowserTools {
                         .string("url", "an absolute URL"),
                         .string("profile", "shared, throwaway, or a throwaway profile's name", default: "shared"),
                         .boolean("background", "open it without making it the active tab", default: false),
-                     ], timeout: .seconds(60)) { [weak host] arguments in
+                     ], timeout: .seconds(110)) { [weak host] arguments in
                 guard let host else { throw DebugError.unavailable("the browser is gone") }
                 let url = try arguments.string("url").map { text -> URL in
                     guard let url = URL(string: text), url.scheme != nil else {
@@ -621,18 +627,24 @@ public enum RAVEBrowserTools {
     /// An action: also reports what the page did meanwhile (dialogs,
     /// downloads, new windows, console errors), when the host captures it.
     static func act<Output: Encodable>(_ arguments: DebugArguments, _ resolve: Resolve,
+                                       afterNavigate: Bool = false,
                                        _ body: @MainActor (Target) async throws -> Output) async throws -> WithEvents<Output> {
         var support: RAVEPageSupport?
         var loadProblem: (@MainActor () -> String?)?
+        var navigatedTarget: Target?
         var mark = 0
         let output = try await run(arguments, resolve) { target in
             support = target.support
             loadProblem = target.loadProblem
+            if afterNavigate { navigatedTarget = target }
             mark = target.support?.lastSequence ?? 0
             return try await body(target)
         }
         var events = support?.events(after: mark).map { "\($0.kind): \($0.text)" } ?? []
         if let problem = loadProblem?() { events.append("loadFailed: \(problem)") }
+        if let navigatedTarget, let hook = navigatedTarget.onDidNavigate {
+            events.append(contentsOf: await hook(navigatedTarget.driver))
+        }
         return WithEvents(value: output, events: events)
     }
 
