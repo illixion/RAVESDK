@@ -28,13 +28,20 @@ public struct RAVESplatPhotoView: View {
     @State private var rig = RAVESplatRig()
 
     public init(scene: GaussianSplatScene, contentID: AnyHashable, cornerRadius: CGFloat = 0, depthScale: Float = 1.5,
-                budget: Int = 0, onReady: @escaping () -> Void = {}) {
+                budget: Int = 150_000, onReady: @escaping () -> Void = {}) {
         self.budget = budget
         self.scene = scene
         self.contentID = contentID
         self.cornerRadius = cornerRadius
         self.depthScale = depthScale
         self.onReady = onReady
+    }
+
+    /// Compiles and caches the splat ShaderGraphMaterial ahead of first use so opening the first
+    /// AI 3D photo does not stall or flash while the USDA shader compiles.
+    @MainActor
+    public static func prewarm() {
+        Task { _ = try? await RAVESplatMaterial.make() }
     }
 
     public var body: some View {
@@ -44,6 +51,7 @@ public struct RAVESplatPhotoView: View {
                 rig.portalWorld.components.set(WorldComponent())
                 if rig.splats.parent !== rig.portalWorld { rig.portalWorld.addChild(rig.splats) }
                 rig.portalPlane.components.set(PortalComponent(target: rig.portalWorld))
+                rig.portalPlane.isEnabled = rig.isReadyFor(contentID)
                 content.add(rig.portalWorld)
                 content.add(rig.portalPlane)
             } update: { _ in
@@ -55,8 +63,7 @@ public struct RAVESplatPhotoView: View {
             }
             .frame(depth: 0, alignment: .front)
             .task(id: TaskKey(content: contentID, budget: budget)) {
-                await rig.build(scene, budget: budget)
-                onReady()
+                await rig.build(scene, contentID: contentID, budget: budget, onReady: onReady)
             }
         }
         .allowsHitTesting(false)
@@ -79,51 +86,60 @@ final class RAVESplatRig {
     @ObservationIgnored private var planeKey = SIMD3<Int>(-1, -1, -1)
     @ObservationIgnored private var layoutKey = SIMD3<Int>(-1, -1, -1)
     @ObservationIgnored private var size = SIMD3<Float>(0, 0, 0)
+    @ObservationIgnored private var readyContentID: AnyHashable?
+    @ObservationIgnored private var hasWrittenMesh = false
+    @ObservationIgnored private var pendingContentID: AnyHashable?
+    @ObservationIgnored private var pendingOnReady: (() -> Void)?
     private(set) var built = 0
 
-    /// The quad spans this many standard deviations each way.
-    static let sigmas: Float = 2.5
+    /// Maximum quad half-extent in standard deviations (per-splat sigma shrinks for lower alpha).
+    static let maxSigmas: Float = 2.0
     /// The plates' nominal eye distance, so both AI 3D views agree.
     static let eyeDistance: Float = RAVEPlatePhotoView.portalPerspectiveDistance
     static let nearInset: Float = RAVEPlatePhotoView.portalNearInset
-    static let stride = 36
+    /// Compact vertex layout: Float3 position (12 B) + 3 × Float16x2 UVs (12 B) = 24 B/vertex.
+    static let stride = 24
     /// sRGB byte to linear light: an unlit colour is linear, and the display encodes it again.
     static let linear: [Float] = (0..<256).map { v in
         let c = Float(v) / 255
         return c <= 0.04045 ? c / 12.92 : powf((c + 0.055) / 1.055, 2.4)
     }
 
-    /// The `budget` Gaussians that matter most (opacity x apparent area), still far to near. Every
-    /// quad is blended, so overdraw is what the render server pays for, and ~700k of them made the
-    /// window lag on the headset (2026-12-20).
-    private static func reduced(_ scene: GaussianSplatScene, budget: Int) -> GaussianSplatScene {
-        guard budget > 0, scene.splats.count > budget else { return scene }
-        var weights = [Float](repeating: 0, count: scene.splats.count)
-        for (i, s) in scene.splats.enumerated() {
-            let z = max(s.center.z, 1e-3)
-            let cross = simd_cross(s.axisA, s.axisB)
-            weights[i] = Float(s.rgba.w) / 255 * simd_length(cross) / (z * z)
-        }
-        let cutoff = weights.sorted(by: >)[budget - 1]
-        var kept = scene
-        kept.splats = []
-        kept.splats.reserveCapacity(budget)
-        for (i, s) in scene.splats.enumerated() where weights[i] >= cutoff && kept.splats.count < budget {
-            kept.splats.append(s)
-        }
-        return kept
+    func isReadyFor(_ contentID: AnyHashable) -> Bool {
+        readyContentID == contentID && hasWrittenMesh && splats.model != nil
     }
 
-    func build(_ source: GaussianSplatScene, budget: Int) async {
-        let scene = Self.reduced(source, budget: budget)
+    func build(_ source: GaussianSplatScene, contentID: AnyHashable, budget: Int, onReady: @escaping () -> Void) async {
+        // Keep the portal hidden while rebuilding so an empty portal world or uncompiled material
+        // never flashes black tiles over the 2D photo.
+        portalPlane.isEnabled = false
+        readyContentID = nil
+        hasWrittenMesh = false
+        pendingContentID = contentID
+        pendingOnReady = nil
+
+        // Run scale-invariant + smooth-region Gaussian merging off the main actor when budget > 0.
+        // budget == 0 keeps the raw unoptimized scene for A/B testing.
+        let scene: GaussianSplatScene
+        if budget > 0 {
+            scene = await Task.detached(priority: .userInitiated) {
+                source.optimized(targetBudget: budget)
+            }.value
+        } else {
+            scene = source
+        }
+        guard !Task.isCancelled else { return }
+
         self.scene = scene
         let count = scene.splats.count
+        guard count > 0 else { return }
+
         var descriptor = LowLevelMesh.Descriptor()
         descriptor.vertexAttributes = [
             .init(semantic: .position, format: .float3, offset: 0),
-            .init(semantic: .uv0, format: .float2, offset: 12),
-            .init(semantic: .uv1, format: .float2, offset: 20),
-            .init(semantic: .uv2, format: .float2, offset: 28),
+            .init(semantic: .uv0, format: .half2, offset: 12),
+            .init(semantic: .uv1, format: .half2, offset: 16),
+            .init(semantic: .uv2, format: .half2, offset: 20),
         ]
         descriptor.vertexLayouts = [.init(bufferIndex: 0, bufferStride: Self.stride)]
         descriptor.vertexCapacity = count * 4
@@ -140,11 +156,33 @@ final class RAVESplatRig {
         }
         self.mesh = mesh
         layoutKey = SIMD3(-1, -1, -1)
-        if size.x > 0 { write(width: size.x, height: size.y, depthScale: size.z) }
+        if size.x > 0 {
+            write(width: size.x, height: size.y, depthScale: size.z)
+        }
         guard let resource = try? await MeshResource(from: mesh),
-              let material = try? await RAVESplatMaterial.make() else { return }
+              let material = try? await RAVESplatMaterial.make(),
+              !Task.isCancelled else { return }
         splats.model = ModelComponent(mesh: resource, materials: [material])
         built += 1
+
+        if hasWrittenMesh, portalPlane.model != nil {
+            finishPresentation(contentID: contentID, onReady: onReady)
+        } else {
+            // layout() has not run with non-zero bounds yet; let it enable the portal once vertices are written.
+            pendingOnReady = onReady
+        }
+    }
+
+    private func finishPresentation(contentID: AnyHashable, onReady: @escaping () -> Void) {
+        readyContentID = contentID
+        portalPlane.isEnabled = true
+        // Let the render server present at least one frame of the populated portal before the
+        // host view fades out the 2D photo underneath.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(40))
+            guard let self, self.readyContentID == contentID else { return }
+            onReady()
+        }
     }
 
     func layout(width: Float, height: Float, corner: Float, depthScale: Float) {
@@ -156,8 +194,13 @@ final class RAVESplatRig {
         }
         size = SIMD3(width, height, depthScale)
         let sizeKey = SIMD3(key.x, key.y, Int((depthScale * 1000).rounded()))
-        guard sizeKey != layoutKey, mesh != nil else { return }
-        write(width: width, height: height, depthScale: depthScale)
+        if sizeKey != layoutKey, mesh != nil {
+            write(width: width, height: height, depthScale: depthScale)
+        }
+        if let onReady = pendingOnReady, let contentID = pendingContentID, hasWrittenMesh, splats.model != nil {
+            pendingOnReady = nil
+            finishPresentation(contentID: contentID, onReady: onReady)
+        }
     }
 
     /// Places every quad for a window `width` x `height` metres.
@@ -171,11 +214,11 @@ final class RAVESplatRig {
         let invNear = 1 / max(scene.nearDepth, 1e-3)
         let invFar = 1 / max(scene.farDepth, scene.nearDepth * 1.01)
         let span = max(invNear - invFar, 1e-6)
-        let k = Self.sigmas
+        let maxK = Self.maxSigmas
         let inset = Self.nearInset
         var maxReach: Float = 0
         mesh.withUnsafeMutableBytes(bufferIndex: 0) { raw in
-            let out = raw.bindMemory(to: Float.self)
+            guard let base = raw.baseAddress else { return }
             scene.splats.withUnsafeBufferPointer { splats in
                 for i in 0..<splats.count {
                     let s = splats[i]
@@ -196,17 +239,32 @@ final class RAVESplatRig {
                               -cy * (L / z * a.y + c.y * dLz * a.z),
                               -dPrime * a.z)
                     }
+                    let alpha = Float(s.rgba.w) / 255
+                    // Shrink the quad extent for lower-opacity splats so invisible tails cost no fill.
+                    let k = min(maxK, sqrt(max(0.5, 2.0 * log(max(alpha, 0.03) / 0.03))))
                     let A = map(s.axisA) * k, B = map(s.axisB) * k
-                    let red = Self.linear[Int(s.rgba.x)], green = Self.linear[Int(s.rgba.y)]
-                    let blue = Self.linear[Int(s.rgba.z)], alpha = Float(s.rgba.w) / 255
-                    var o = i * 4 * 9
-                    for (su, sv) in [(Float(-1), Float(-1)), (1, -1), (-1, 1), (1, 1)] {
+                    let hr = Float16(Self.linear[Int(s.rgba.x)])
+                    let hg = Float16(Self.linear[Int(s.rgba.y)])
+                    let hb = Float16(Self.linear[Int(s.rgba.z)])
+                    let ha = Float16(alpha)
+                    let hk = Float16(k)
+                    let hnk = Float16(-k)
+                    var byteOff = i * 4 * Self.stride
+                    for (su, sv, hu, hv) in [(Float(-1), Float(-1), hnk, hnk),
+                                             (1, -1, hk, hnk),
+                                             (-1, 1, hnk, hk),
+                                             (1, 1, hk, hk)] {
                         let p = center + A * su + B * sv
-                        out[o] = p.x; out[o + 1] = p.y; out[o + 2] = p.z
-                        out[o + 3] = su * k; out[o + 4] = sv * k
-                        out[o + 5] = red; out[o + 6] = green
-                        out[o + 7] = blue; out[o + 8] = alpha
-                        o += 9
+                        base.storeBytes(of: p.x, toByteOffset: byteOff, as: Float.self)
+                        base.storeBytes(of: p.y, toByteOffset: byteOff + 4, as: Float.self)
+                        base.storeBytes(of: p.z, toByteOffset: byteOff + 8, as: Float.self)
+                        base.storeBytes(of: hu, toByteOffset: byteOff + 12, as: Float16.self)
+                        base.storeBytes(of: hv, toByteOffset: byteOff + 14, as: Float16.self)
+                        base.storeBytes(of: hr, toByteOffset: byteOff + 16, as: Float16.self)
+                        base.storeBytes(of: hg, toByteOffset: byteOff + 18, as: Float16.self)
+                        base.storeBytes(of: hb, toByteOffset: byteOff + 20, as: Float16.self)
+                        base.storeBytes(of: ha, toByteOffset: byteOff + 22, as: Float16.self)
+                        byteOff += Self.stride
                     }
                     maxReach = max(maxReach, abs(center.x), abs(center.y))
                 }
@@ -216,6 +274,7 @@ final class RAVESplatRig {
         mesh.parts.replaceAll([LowLevelMesh.Part(indexCount: scene.splats.count * 6, topology: .triangle,
                                                  bounds: BoundingBox(min: SIMD3(-half, -half, -relief - 0.5),
                                                                      max: SIMD3(half, half, 0.1)))])
+        hasWrittenMesh = true
     }
 }
 
