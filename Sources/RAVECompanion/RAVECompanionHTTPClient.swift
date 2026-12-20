@@ -67,19 +67,21 @@ public actor RAVECompanionHTTPClient {
 
     /// Sends one request and returns the whole response. A kept-alive connection the host has
     /// since closed is replaced, and the request sent again, once.
+    /// - Parameter timeout: this exchange's limit, when it may take longer than the client's
+    ///   (a request the host works on for a while, a large answer).
     public func send(_ method: String, _ path: String, headers: [String: String] = [:],
-                     body: Data? = nil) async throws -> Response {
+                     body: Data? = nil, timeout: Duration? = nil) async throws -> Response {
         let request = Self.encode(method: method, path: path, host: hosts.first ?? "", headers: headers, body: body)
         let expectsBody = method.uppercased() != "HEAD"
         if let reused = idle.popLast() {
             do {
-                return try await exchange(on: reused, request, expectsBody: expectsBody, reused: true)
+                return try await exchange(on: reused, request, expectsBody: expectsBody, reused: true, timeout: timeout)
             } catch Retry.staleConnection {
                 Self.log.debug("A kept-alive connection had closed; reconnecting")
             }
         }
         let fresh = try await connect()
-        return try await exchange(on: fresh, request, expectsBody: expectsBody, reused: false)
+        return try await exchange(on: fresh, request, expectsBody: expectsBody, reused: false, timeout: timeout)
     }
 
     /// Closes every idle connection.
@@ -91,9 +93,9 @@ public actor RAVECompanionHTTPClient {
     private enum Retry: Error { case staleConnection }
 
     private func exchange(on connection: Connection, _ request: Data, expectsBody: Bool,
-                          reused: Bool) async throws -> Response {
+                          reused: Bool, timeout exchangeTimeout: Duration? = nil) async throws -> Response {
         let limit = maxBodyBytes
-        let timeout = timeout
+        let timeout = exchangeTimeout ?? timeout
         let result: (Response, Bool)
         do {
             result = try await Self.withTimeout(timeout, cancelling: connection) {
