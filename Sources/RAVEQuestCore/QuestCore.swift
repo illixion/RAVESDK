@@ -434,6 +434,14 @@ private func jellyfin(_ c: Command, client: JellyfinHTTP) async throws -> [Strin
         if let season = c.seasonID { query.append(URLQueryItem(name: "seasonId", value: try requireID(season))) }
         let page = try JSONDecoder().decode(Page.self, from: await client.data("Shows/\(series)/Episodes", query: query))
         return pageJSON(page, start: max(0, c.startIndex ?? 0))
+    case "similar":
+        // "More Like This" beside a title or a series.
+        let user = try requireID(c.userID), itemID = try requireID(c.itemID)
+        let page = try JSONDecoder().decode(Page.self, from: await client.data("Items/\(itemID)/Similar", query: [
+            URLQueryItem(name: "userId", value: user), URLQueryItem(name: "Fields", value: itemFields),
+            URLQueryItem(name: "Limit", value: String(min(100, max(1, c.limit ?? 16)))),
+        ]))
+        return ["items": page.Items.map(itemJSON)]
     case "nextUp":
         // The episode a series continues with, if it has one.
         let user = try requireID(c.userID), series = try requireID(c.seriesID)
@@ -644,6 +652,8 @@ private func audioTracksJSON(_ media: MediaDescription, streams: [Stream]?,
         if let ordinal = embedded.firstIndex(where: { $0.index == track.index }) { value["ordinal"] = ordinal }
         if let spatial = track.spatialFormat { value["spatialFormat"] = spatial }
         if let stream = streams?.first(where: { $0.Index == track.index }) {
+            // The file's own name for the track ("Commentary"), apart from the server's composed one.
+            if let title = stream.Title { value["title"] = title }
             if let layout = stream.ChannelLayout { value["layout"] = layout }
             if let rate = stream.SampleRate { value["sampleRate"] = rate }
             if let rate = stream.BitRate { value["bitrate"] = rate }
@@ -659,7 +669,7 @@ private func subtitleTracksJSON(_ source: Source) -> [[String: Any]] {
                 "codec": kind.codec,
                 // Text is drawn by the player; pictures have to be burned into the video.
                 "playable": kind.isText, "burnIn": kind.isImage,
-                "forced": track.IsForced ?? false, "language": track.Language ?? ""]
+                "forced": track.IsForced ?? false, "language": track.Language ?? "", "title": track.Title ?? ""]
     }
 }
 

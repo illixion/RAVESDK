@@ -172,6 +172,19 @@ extension QuestPlaybackTests {
         #expect(StubJellyfin.requests.last?.query["seriesId"] == Self.item)
     }
 
+    @Test func moreLikeThisAsksForTheTitle() async throws {
+        let movie = #"{"Id":"m1","Name":"Other","Type":"Movie","ProductionYear":1999}"#
+        StubJellyfin.reset(item: nil, spatial: .status(404),
+                           routes: ["GET /Items/\(Self.item)/Similar": .json(Self.list([movie]))])
+        let reply = try await Self.run("similar", ["itemID": Self.item])
+        let entry = try #require((reply["items"] as? [[String: Any]])?.first)
+        #expect(entry["id"] as? String == "m1")
+        #expect(entry["year"] as? Int == 1999)
+        let query = try #require(StubJellyfin.requests.last).query
+        #expect(query["userId"] == Self.user)
+        #expect(query["Limit"] == "16")
+    }
+
     @Test func homeSurvivesAFailingRow() async throws {
         let movie = #"{"Id":"m1","Name":"Film","Type":"Movie"}"#
         StubJellyfin.reset(item: nil, spatial: .status(404), routes: [
