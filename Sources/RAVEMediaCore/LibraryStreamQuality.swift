@@ -1,12 +1,17 @@
 /*
  Hypnos - Library feature: streaming quality
 
- What a Library title is streamed at. `auto` plays the original (direct
- play, or a full-quality remux of a file Apple players can't open) and
- steps down a level when the stream can't keep up; `original` is the same
- start that never steps down ("Always Direct Play"); the rest cap the
+ What a Library title's picture is streamed at. `auto` plays the original
+ (direct play, or a full-quality remux of a file Apple players can't open) and
+ steps down a level when the stream can't keep up; `original` is the same start
+ that never steps down ("Always Direct Play"); the rest cap the **video's**
  bitrate, so on a slow link a title can start low rather than stall on the
  original first.
+
+ A level is the video's bitrate and nothing else. The sound comes on top and is
+ a choice of its own (`LibraryAudioPreference`, `LibraryAudioPlanner`). Nor
+ does a level name a picture size: the source's is asked for, and the server
+ shrinks it only as far as its own bitrate table says (`LibraryServerPicture`).
 
  One preference for every title, chosen on the detail page or from the
  player: picking a level mid-film is also the answer for the next one.
@@ -35,8 +40,8 @@ public enum LibraryStreamQuality: String, CaseIterable, Codable, Sendable {
     /// The capped levels, highest first: what `auto` steps down through.
     public static let capped: [LibraryStreamQuality] = [.mbps40, .mbps30, .mbps20, .mbps10, .mbps4, .mbps1_5]
 
-    /// Total bitrate (video + audio), or nil for the original.
-    public var maxBitrate: Int? {
+    /// The video's bitrate, or nil for the original. The sound comes on top.
+    public var videoBitrate: Int? {
         switch self {
         case .auto, .original: nil
         case .mbps40: 40_000_000
@@ -48,70 +53,22 @@ public enum LibraryStreamQuality: String, CaseIterable, Codable, Sendable {
         }
     }
 
-    /// The largest picture worth sending at the bitrate.
-    public var maxWidth: Int? {
-        switch self {
-        case .auto, .original: nil
-        case .mbps40: 3840
-        case .mbps30: 2560
-        case .mbps20, .mbps10: 1920
-        case .mbps4: 1280
-        case .mbps1_5: 854
-        }
-    }
-
-    public var maxHeight: Int? {
-        switch self {
-        case .auto, .original: nil
-        case .mbps40: 2160
-        case .mbps30: 1440
-        case .mbps20, .mbps10: 1080
-        case .mbps4: 720
-        case .mbps1_5: 480
-        }
-    }
-
-    /// Audio within the cap: 5.1 AAC down to 1080p, stereo below.
-    public var audioBitrate: Int {
-        switch self {
-        case .mbps4: 256_000
-        case .mbps1_5: 128_000
-        default: 640_000
-        }
-    }
-
-    public var audioChannels: Int {
-        switch self {
-        case .mbps4, .mbps1_5: 2
-        default: 6
-        }
-    }
-
     public var title: String {
         switch self {
         case .auto: "Auto"
         case .original: "Always Direct Play"
-        case .mbps40: "4K · 40 Mbps"
-        case .mbps30: "1440p · 30 Mbps"
-        case .mbps20: "1080p · 20 Mbps"
-        case .mbps10: "1080p · 10 Mbps"
-        case .mbps4: "720p · 4 Mbps"
-        case .mbps1_5: "480p · 1.5 Mbps"
+        case .mbps40: "40 Mbps"
+        case .mbps30: "30 Mbps"
+        case .mbps20: "20 Mbps"
+        case .mbps10: "10 Mbps"
+        case .mbps4: "4 Mbps"
+        case .mbps1_5: "1.5 Mbps"
         }
     }
 
     /// Short form for a label next to the level in force.
     public var shortTitle: String {
-        switch self {
-        case .auto: "Auto"
-        case .original: "Original"
-        case .mbps40: "4K"
-        case .mbps30: "1440p"
-        case .mbps20: "1080p 20"
-        case .mbps10: "1080p 10"
-        case .mbps4: "720p"
-        case .mbps1_5: "480p"
-        }
+        self == .original ? "Original" : title
     }
 
     public var detail: String? {
@@ -122,41 +79,35 @@ public enum LibraryStreamQuality: String, CaseIterable, Codable, Sendable {
         }
     }
 
-    /// Whether a source at `sourceBitrate` needs this level's transcode at
-    /// all: a cap above the file's own bitrate would only cost a server
-    /// encode for the same picture.
+    /// Whether a source whose video runs at `sourceBitrate` needs this level's
+    /// transcode at all: a cap above the file's own bitrate would only cost a
+    /// server encode for the same picture. The video's bitrate, or the file's
+    /// total where only that is known.
     public func caps(sourceBitrate: Int?) -> Bool {
-        guard let maxBitrate else { return false }
+        guard let videoBitrate else { return false }
         guard let sourceBitrate, sourceBitrate > 0 else { return true }
-        return sourceBitrate > maxBitrate
+        return sourceBitrate > videoBitrate
     }
 
-    /// The capped level a stream URL was built at (its
-    /// `MaxStreamingBitrate`), or nil for the original. Read off the URL so
-    /// it stays true through renewed play sessions and restored windows.
+    /// The capped level a stream URL was built at (its `VideoBitrate`), or nil
+    /// for the original. Read off the URL so it stays true through renewed play
+    /// sessions and restored windows.
     public static func level(ofStream url: URL) -> LibraryStreamQuality? {
-        guard let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-            .queryItems?.first(where: { $0.name == "MaxStreamingBitrate" })?.value,
-            let bitrate = Int(value)
-        else { return nil }
-        return capped.first { $0.maxBitrate == bitrate }
-    }
-
-    /// The highest capped level whose picture is smaller than `height`, at
-    /// or below `current` (nil: the original): where a stream whose picture
-    /// is too large to convert to 3D in time goes. Nil when nothing lower
-    /// would make the picture smaller.
-    public static func smallerPicture(than height: Int, from current: LibraryStreamQuality?) -> LibraryStreamQuality? {
-        let ceiling = current?.maxBitrate ?? Int.max
-        return capped.first { ($0.maxBitrate ?? 0) <= ceiling && ($0.maxHeight ?? 0) < height && $0 != current }
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func level(_ name: String) -> LibraryStreamQuality? {
+            guard let bitrate = items.first(where: { $0.name == name })?.value.flatMap(Int.init) else { return nil }
+            return capped.first { $0.videoBitrate == bitrate }
+        }
+        // A URL saved before a level meant the video alone names it as the total.
+        return level("VideoBitrate") ?? level("MaxStreamingBitrate")
     }
 
     /// The next level down from what is playing now, or nil at the bottom.
-    /// `current` nil is the original, whose own bitrate decides where the
+    /// `current` nil is the original, whose own video bitrate decides where the
     /// first step lands: a 6 Mbps file steps to 4 Mbps, not to 20.
     public static func stepDown(from current: LibraryStreamQuality?, sourceBitrate: Int?) -> LibraryStreamQuality? {
-        let ceiling = current?.maxBitrate ?? sourceBitrate ?? Int.max
-        return capped.first { ($0.maxBitrate ?? 0) < ceiling }
+        let ceiling = current?.videoBitrate ?? sourceBitrate ?? Int.max
+        return capped.first { ($0.videoBitrate ?? 0) < ceiling }
     }
 
     /// The picture class of a `width`×`height` source, as its height in the
@@ -171,24 +122,12 @@ public enum LibraryStreamQuality: String, CaseIterable, Codable, Sendable {
         return ladder.first { long >= $0.long || short >= $0.short }?.height ?? 360
     }
 
-    /// The choices a player offers for a source: Auto and the original, and
-    /// each capped level that would actually send something different. A
-    /// level whose picture class is above the source's would only send the
-    /// source's own picture under that level's name (a 1080p film offered
-    /// as "4K"), and one whose cap is above the source's bitrate plays the
-    /// original anyway (`caps(sourceBitrate:)`); neither is offered. With the
-    /// source's size unknown, every level that caps its bitrate is.
-    public static func offered(sourceWidth: Int?, sourceHeight: Int?, sourceBitrate: Int?) -> [LibraryStreamQuality] {
-        let sourceClass: Int? = if let sourceWidth, let sourceHeight, sourceWidth > 0, sourceHeight > 0 {
-            pictureClass(width: sourceWidth, height: sourceHeight)
-        } else {
-            nil
-        }
-        return [.auto, .original] + capped.filter { level in
-            guard level.caps(sourceBitrate: sourceBitrate) else { return false }
-            guard let sourceClass, let height = level.maxHeight else { return true }
-            return height <= sourceClass
-        }
+    /// The choices a player offers for a source: Auto and the original, and each
+    /// capped level that would actually send something different (one whose cap
+    /// is above the source's own bitrate plays the original anyway, see
+    /// `caps(sourceBitrate:)`). With the source's bitrate unknown, every level.
+    public static func offered(sourceBitrate: Int?) -> [LibraryStreamQuality] {
+        [.auto, .original] + capped.filter { $0.caps(sourceBitrate: sourceBitrate) }
     }
 }
 

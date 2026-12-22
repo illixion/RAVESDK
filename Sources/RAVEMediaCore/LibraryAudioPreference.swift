@@ -16,6 +16,9 @@ public enum LibraryAudioPreference: String, Codable, CaseIterable, Sendable {
     case compressed
     /// A plain 5.1 channel mix with no object metadata.
     case surround
+
+    /// The key the choice is saved under.
+    public static let defaultsKey = "library.audioFormat"
 }
 
 /// Why a preference isn't what plays.
@@ -24,6 +27,8 @@ public enum LibraryAudioPreferenceReason: String, Codable, Sendable {
     case noObjectRenderer = "no_object_renderer"
     /// The title's sound carries no objects.
     case noObjects = "no_objects"
+    /// The title has objects but the server can't send them.
+    case noObjectServer = "no_object_server"
     /// The title has no lossless sound to keep.
     case sourceLossy = "source_lossy"
     /// The title's sound has fewer than six channels.

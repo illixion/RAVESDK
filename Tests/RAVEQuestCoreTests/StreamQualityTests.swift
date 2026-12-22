@@ -6,7 +6,6 @@ import Testing
 @Suite struct StreamQualityTests {
     @Test func stepsDownThroughFourteenFortyP() {
         #expect(LibraryStreamQuality.capped == [.mbps40, .mbps30, .mbps20, .mbps10, .mbps4, .mbps1_5])
-        #expect(LibraryStreamQuality.mbps30.maxWidth == 2560 && LibraryStreamQuality.mbps30.maxHeight == 1440)
         // An 86 Mbps original steps to 4K first, a 35 Mbps one to 1440p.
         #expect(LibraryStreamQuality.stepDown(from: nil, sourceBitrate: 86_000_000) == .mbps40)
         #expect(LibraryStreamQuality.stepDown(from: nil, sourceBitrate: 35_000_000) == .mbps30)
@@ -14,28 +13,96 @@ import Testing
         #expect(LibraryStreamQuality.stepDown(from: .mbps30, sourceBitrate: nil) == .mbps20)
     }
 
-    @Test func aSmallerPictureForThreeD() {
-        // A 4K original or 4K stream: 1440p; 1440p: 1080p.
-        #expect(LibraryStreamQuality.smallerPicture(than: 2160, from: nil) == .mbps30)
-        #expect(LibraryStreamQuality.smallerPicture(than: 2160, from: .mbps40) == .mbps30)
-        #expect(LibraryStreamQuality.smallerPicture(than: 1440, from: .mbps30) == .mbps20)
-        // Never above what is playing: a 4K picture at a 10 Mbps cap goes to 720p, not up to 1440p.
-        #expect(LibraryStreamQuality.smallerPicture(than: 2160, from: .mbps10) == .mbps4)
-        #expect(LibraryStreamQuality.smallerPicture(than: 480, from: nil) == nil)
+    @Test func readsTheLevelBackOffTheURL() throws {
+        let url = try #require(URL(string: "http://h/Videos/1/master.m3u8?VideoBitrate=30000000&AudioBitrate=640000"))
+        #expect(LibraryStreamQuality.level(ofStream: url) == .mbps30)
+        // A URL saved when the number was the stream's total still reads back.
+        let old = try #require(URL(string: "http://h/Videos/1/master.m3u8?MaxStreamingBitrate=30000000&VideoBitrate=29360000"))
+        #expect(LibraryStreamQuality.level(ofStream: old) == .mbps30)
+        let original = try #require(URL(string: "http://h/Videos/1/master.m3u8?VideoBitrate=200000000"))
+        #expect(LibraryStreamQuality.level(ofStream: original) == nil)
     }
 
-    @Test func readsTheLevelBackOffTheURL() throws {
-        let url = try #require(URL(string: "http://h/Videos/1/master.m3u8?MaxStreamingBitrate=30000000"))
-        #expect(LibraryStreamQuality.level(ofStream: url) == .mbps30)
+    @Test func aLevelIsAVideoBitrateAndNothingElse() {
+        #expect(LibraryStreamQuality.mbps30.videoBitrate == 30_000_000 && LibraryStreamQuality.mbps30.title == "30 Mbps")
+        #expect(LibraryStreamQuality.mbps1_5.shortTitle == "1.5 Mbps")
+        #expect(LibraryStreamQuality.mbps10.caps(sourceBitrate: 12_000_000))
+        #expect(!LibraryStreamQuality.mbps10.caps(sourceBitrate: 8_000_000))
+    }
+
+    @Test func aMeasuredLinkPassesOverLevelsItCannotCarry() {
+        // 4K original, 8 Mbps measured, 5.1 AAC beside it: straight to 4.
+        #expect(LibraryStreamQuality.stepDown(from: nil, sourceBitrate: 40_000_000, linkBitrate: 8_000_000,
+                                              soundBitrate: 384_000) == .mbps4)
+        #expect(LibraryStreamQuality.stepDown(from: .mbps10, sourceBitrate: nil, linkBitrate: nil,
+                                              soundBitrate: nil) == .mbps4)
+        // At the bottom, the same level again only while the sound has something left to give.
+        #expect(LibraryStreamQuality.stepDown(from: .mbps1_5, sourceBitrate: nil, linkBitrate: 1_000_000,
+                                              soundBitrate: 768_000) == .mbps1_5)
+        #expect(LibraryStreamQuality.stepDown(from: .mbps1_5, sourceBitrate: nil, linkBitrate: 1_000_000,
+                                              soundBitrate: 192_000) == nil)
+    }
+
+    @Test func theServerShrinksAPictureByItsOwnTable() {
+        #expect(LibraryServerPicture.size(width: 3840, height: 2160, videoBitrate: 40_000_000, codec: "h264",
+                                          frameRate: 24) == (3840, 2160))
+        #expect(LibraryServerPicture.size(width: 3840, height: 2160, videoBitrate: 10_000_000, codec: "h264",
+                                          frameRate: 24) == (1920, 1080))
+        #expect(LibraryServerPicture.size(width: 1920, height: 800, videoBitrate: 1_500_000, codec: "h264",
+                                          frameRate: 24) == (1280, 532))
+    }
+}
+
+/// The sound rules the Apple players and the Quest app share.
+@Suite struct LibraryAudioPlannerTests {
+    static let apple = [LibraryAudioDecoder(codec: "aac", maxChannels: 8), LibraryAudioDecoder(codec: "eac3", maxChannels: 8),
+                        LibraryAudioDecoder(codec: "flac", maxChannels: 8)]
+    static let tracks = [
+        LibraryAudioStream(index: 1, codec: "truehd", channels: 8, language: "eng", isDefault: true,
+                           spatialFormat: "DolbyAtmos", bitrate: 4_500_000),
+        LibraryAudioStream(index: 2, codec: "eac3", channels: 6, language: "eng", spatialFormat: "DolbyAtmos",
+                           bitrate: 768_000),
+    ]
+
+    static func plan(_ preference: LibraryAudioPreference, quality: LibraryStreamQuality = .auto, link: Int? = nil,
+                     objects: LibraryObjectSupport = .unrendered) -> LibraryAudioPlan? {
+        LibraryAudioPlanner.plan(tracks, preference: preference, index: nil, quality: quality, linkBitrate: link,
+                                 decoders: apple, objects: objects) { track, form, _ in
+            (LibraryAudioPlanner.serverTarget(track, form: form, decoders: apple), 10_000_000)
+        }
+    }
+
+    @Test func byDefaultNothingIsLost() {
+        let plan = Self.plan(.automatic)
+        #expect(plan?.stream.index == 1 && plan?.target == LibraryAudioTarget(codec: "flac", channels: 8, bitrate: nil))
+        #expect(plan?.reason == nil && plan?.isReducedForNetwork == false)
+    }
+
+    @Test func eachFormatIsWhatItSays() {
+        #expect(Self.plan(.compressed)?.stream.index == 2 && Self.plan(.compressed)?.target == nil)
+        #expect(Self.plan(.lossless)?.target?.codec == "flac")
+        // Both tracks carry objects, so 5.1 is a mix made from the default.
+        #expect(Self.plan(.surround)?.target == LibraryAudioTarget(codec: "flac", channels: 6, bitrate: nil))
+        #expect(Self.plan(.objectAudio)?.reason == .noObjectRenderer)
+        #expect(Self.plan(.objectAudio, objects: .server(hasObjects: false))?.reason == .noObjectServer)
+        #expect(Self.plan(.objectAudio, objects: .server(hasObjects: true))?.reason == nil)
+    }
+
+    @Test func aPoorLinkTakesFiveOneThenStereo() {
+        let surround = Self.plan(.automatic, quality: .mbps4)
+        #expect(surround?.isReducedForNetwork == true && surround?.stream.index == 2 && surround?.needsServer == true)
+        let stereo = Self.plan(.automatic, quality: .mbps1_5)
+        #expect(stereo?.target == LibraryAudioTarget(codec: "aac", channels: 2, bitrate: 192_000))
+        // A fast link keeps everything whatever the level.
+        #expect(Self.plan(.automatic, quality: .mbps1_5, link: 100_000_000)?.isReducedForNetwork == false)
     }
 }
 
 /// What a player's Quality menu lists for a source.
 @Suite struct OfferedStreamQualityTests {
-    @Test func aTenEightyPFilmIsNotOfferedFourK() {
-        // 1080p at 30 Mbps: no 4K or 1440p (they'd send the same 1080p), and
-        // the 20 Mbps 1080p cap is a real choice below the source's bitrate.
-        let offered = LibraryStreamQuality.offered(sourceWidth: 1920, sourceHeight: 1080, sourceBitrate: 30_000_000)
+    @Test func onlyLevelsBelowTheSourceAreOffered() {
+        // A 30 Mbps film: a cap at or above its own bitrate would only cost an encode.
+        let offered = LibraryStreamQuality.offered(sourceBitrate: 30_000_000)
         #expect(offered == [.auto, .original, .mbps20, .mbps10, .mbps4, .mbps1_5])
     }
 
@@ -49,18 +116,17 @@ import Testing
     }
 
     @Test func aLowBitrateSourceOffersOnlyWhatCapsIt() {
-        // 1080p at 8 Mbps: neither 1080p cap would change anything.
-        let offered = LibraryStreamQuality.offered(sourceWidth: 1920, sourceHeight: 1080, sourceBitrate: 8_000_000)
+        let offered = LibraryStreamQuality.offered(sourceBitrate: 8_000_000)
         #expect(offered == [.auto, .original, .mbps4, .mbps1_5])
     }
 
     @Test func aFourKRemuxOffersEveryLevel() {
-        let offered = LibraryStreamQuality.offered(sourceWidth: 3840, sourceHeight: 2160, sourceBitrate: 60_000_000)
+        let offered = LibraryStreamQuality.offered(sourceBitrate: 60_000_000)
         #expect(offered == [.auto, .original] + LibraryStreamQuality.capped)
     }
 
     @Test func anUnknownSourceOffersEveryLevel() {
-        #expect(LibraryStreamQuality.offered(sourceWidth: nil, sourceHeight: nil, sourceBitrate: nil)
+        #expect(LibraryStreamQuality.offered(sourceBitrate: nil)
             == [.auto, .original] + LibraryStreamQuality.capped)
     }
 }
