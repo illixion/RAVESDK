@@ -111,9 +111,11 @@ struct PlaybackPlannerTests {
         var capabilities = Self.headset
         capabilities.audio = [.init(codec: "aac", maxChannels: 8), .init(codec: "flac", maxChannels: 2)]
         let decision = Self.decide(Self.media(audio: [Self.audio(1, "truehd", channels: 8)]), PlaybackChoice(), capabilities)
+        // AAC keeps more of the channels than a stereo FLAC, though the server
+        // stops it at 5.1, and the plan says so.
         #expect(decision.audioTarget?.codec == "aac")
-        #expect(decision.audioTarget?.channels == 8)
-        #expect(decision.notes.contains(.audioLossy) && !decision.notes.contains(.audioDownmixed))
+        #expect(decision.audioTarget?.channels == 6)
+        #expect(decision.notes.contains(.audioLossy) && decision.notes.contains(.audioDownmixed))
         // Stereo fits FLAC, so it stays lossless.
         let stereo = Self.decide(Self.media(audio: [Self.audio(1, "truehd")]), PlaybackChoice(), capabilities)
         #expect(stereo.audioTarget?.codec == "flac")
@@ -158,13 +160,13 @@ struct PlaybackPlannerTests {
         #expect(decision.audioTarget == nil)
         let query = Self.query(decision, media)
         #expect(query["AllowVideoStreamCopy"] == "false")
-        // An HDR picture is asked for as HEVC; H.264 only where the server has no HEVC encoder.
-        let hdr = picture.rangeType != "SDR"
-        #expect(query["VideoCodec"] == (hdr ? "hevc,h264" : "h264"))
-        #expect(query["hevc-rangetype"] == (hdr ? "SDR,HDR10,HLG" : nil))
+        // HEVC where the headset decodes it (ten bits, and Jellyfin keeps more
+        // of the picture's size in it); H.264 where the server encodes no HEVC.
+        #expect(query["VideoCodec"] == "hevc,h264")
+        #expect(query["hevc-rangetype"] == "SDR,HDR10,HLG")
         #expect(query["AllowAudioStreamCopy"] == "true")
         #expect(Int(query["VideoBitrate"] ?? "")! >= 12_000_000)
-        #expect(Int(query["MaxWidth"] ?? "")! <= 4096)
+        #expect(Int(query["MaxWidth"] ?? "")! <= 8192)
     }
 
     @Test func hdrIsPlayedAsItIsAndSaidSo() {
@@ -185,10 +187,13 @@ struct PlaybackPlannerTests {
         #expect(decision.method == .videoTranscode)
         #expect(decision.reasons == [.bitrateCap])
         #expect(decision.audioTarget == nil)
-        #expect(Self.query(decision, media)["VideoBitrate"] == "9360000")
+        // A level is the video's bitrate alone; the sound comes on top.
+        #expect(Self.query(decision, media)["VideoBitrate"] == "10000000")
 
-        // Under a cap the source already fits, nothing changes.
-        #expect(Self.decide(Self.media(bitrate: 4_000_000), PlaybackChoice(quality: .mbps10)).method == .directPlay)
+        // Under a cap the video already fits, nothing changes.
+        var small = Self.media(bitrate: 9_000_000)
+        small.video?.bitrate = 4_000_000
+        #expect(Self.decide(small, PlaybackChoice(quality: .mbps10)).method == .directPlay)
     }
 
     /// The headset as measured (Quest 3): AC-3 and E-AC-3 decode to 5.1 and a
@@ -223,87 +228,216 @@ struct PlaybackPlannerTests {
     }
 
     @Test(arguments: [LibraryStreamQuality.mbps40, .mbps30, .mbps20, .mbps10])
-    func aCapWithRoomKeepsTheSoundLossless(quality: LibraryStreamQuality) {
+    func aLevelIsTheVideosBitrateAndTheSoundStaysLossless(quality: LibraryStreamQuality) {
         for (codec, profile, channels) in [("truehd", nil, 8), ("dts", "DTS-HD MA", 6), ("dts", "DTS", 6), ("alac", nil, 8)]
             as [(String, String?, Int)] {
-            let media = Self.media(audio: [Self.audio(1, codec, profile: profile, channels: channels)], bitrate: 80_000_000)
+            let media = Self.film(width: 1920, height: 1080,
+                                  audio: [Self.audio(1, codec, profile: profile, channels: channels)])
             let decision = Self.onQuest(media, PlaybackChoice(quality: quality))
             #expect(decision.audioTarget == .init(codec: "flac", channels: channels, bitrate: nil), "\(codec) at \(quality)")
             #expect(!decision.notes.contains(.audioLossy) && !decision.notes.contains(.audioDownmixed))
-            // The picture gives up the bits the sound takes.
-            let video = Int(Self.query(decision, media)["VideoBitrate"] ?? "")!
-            #expect(video >= PlaybackPlanner.minimumVideoBitrate(quality))
-            #expect(video <= quality.maxBitrate! - 640_000)
+            #expect(Self.query(decision, media)["VideoBitrate"] == String(quality.maxBitrate!))
         }
     }
 
-    @Test func theSmallerPictureBesideLosslessSoundIsSaid() {
-        var media = Self.media(audio: [Self.audio(1, "truehd", channels: 8)], bitrate: 80_000_000)
-        media.video?.width = 1920
-        media.video?.height = 1080
-        let low = Self.onQuest(media, PlaybackChoice(quality: .mbps10))
-        #expect(low.audioTarget?.codec == "flac")
-        #expect(low.videoTarget?.maxWidth == 1280 && low.videoTarget?.maxHeight == 720)
-        #expect(low.notes.contains(.videoDownscaled))
-        let high = Self.onQuest(media, PlaybackChoice(quality: .mbps20))
-        #expect(high.videoTarget?.maxWidth == 1920 && !high.notes.contains(.videoDownscaled))
-    }
-
-    @Test func aLosslessTrackThatFitsACapIsCopiedUntouched() {
-        let media = Self.media(audio: [Self.audio(1, "flac", channels: 6)], bitrate: 60_000_000)
+    @Test func aLosslessTrackIsCopiedBesideACappedPicture() {
+        let media = Self.film(width: 1920, height: 1080, audio: [Self.audio(1, "flac", channels: 6)])
         let decision = Self.onQuest(media, PlaybackChoice(quality: .mbps10))
         #expect(decision.method == .videoTranscode)
         #expect(decision.audioTarget == nil)
         #expect(Self.query(decision, media)["AllowAudioStreamCopy"] == "true")
-        // 10 Mbps less six channels of 24-bit 48 kHz FLAC.
-        let flacBits: Int = 4_147_200
-        #expect(Self.query(decision, media)["VideoBitrate"] == String(10_000_000 - flacBits))
+        #expect(Self.query(decision, media)["VideoBitrate"] == "10000000")
     }
 
-    @Test func theSourcesOwnBitrateDecidesWhatFits() {
-        var track = Self.audio(1, "truehd", channels: 8)
-        track.bitrate = 3_000_000
-        let media = Self.media(audio: [track], bitrate: 80_000_000)
-        let decision = Self.onQuest(media, PlaybackChoice(quality: .mbps10))
-        #expect(decision.audioTarget?.codec == "flac")
-        #expect(Self.query(decision, media)["VideoBitrate"] == "7000000")
-        track.bitrate = 9_000_000
-        #expect(Self.onQuest(Self.media(audio: [track], bitrate: 80_000_000), PlaybackChoice(quality: .mbps10))
-            .audioTarget?.codec == "aac")
+    static func film(width: Int, height: Int, audio: [MediaDescription.Audio]) -> MediaDescription {
+        var media = media(audio: audio, bitrate: 80_000_000)
+        media.video = video(width: width, height: height)
+        media.video?.bitrate = 75_000_000
+        return media
     }
 
-    @Test func aCapWithoutRoomEncodesAndSaysSo() {
-        let media = Self.media(audio: [Self.audio(1, "truehd", channels: 8)], bitrate: 80_000_000)
-        let decision = Self.onQuest(media, PlaybackChoice(quality: .mbps4))
-        #expect(decision.audioTarget?.codec == "aac")
-        #expect(decision.notes.contains(.audioLossy))
-        // Stereo still fits.
-        let stereo = Self.media(audio: [Self.audio(1, "flac")], bitrate: 80_000_000)
-        let small = Self.onQuest(stereo, PlaybackChoice(quality: .mbps4))
-        #expect(small.audioTarget == nil && !small.notes.contains(.audioLossy))
-    }
+    static let theatrical = [audio(1, "truehd", channels: 8, isDefault: true, spatial: "DolbyAtmos"),
+                             audio(2, "eac3", channels: 6, spatial: "DolbyAtmos")]
 
-    static func withObjects(_ first: MediaDescription.Audio, language: String = "eng") -> MediaDescription {
-        media(audio: [first, audio(2, "eac3", channels: 6, language: language, spatial: "DolbyAtmos")],
-              bitrate: 80_000_000)
-    }
-
-    @Test func anObjectTrackIsPlayedRatherThanALossyConversion() {
-        let lossless = Self.withObjects(Self.audio(1, "truehd", channels: 8, isDefault: true))
-        let low = Self.onQuest(lossless, PlaybackChoice(quality: .mbps4))
-        #expect(low.audio?.index == 2 && low.substitutedAudio == 1)
-        #expect(low.audioTarget == nil && low.audioOrdinal == 1)
-        #expect(!low.notes.contains(.audioLossy))
-        // A lossless conversion costs nothing, so the default stays.
-        for quality in [LibraryStreamQuality.auto, .mbps20] {
-            let high = Self.onQuest(lossless, PlaybackChoice(quality: quality))
-            #expect(high.audio?.index == 1 && high.substitutedAudio == nil, "\(quality)")
+    @Test func theSourcesSizeIsAskedForAtEveryLevel() {
+        let media = Self.film(width: 3840, height: 2160, audio: Self.theatrical)
+        for quality in LibraryStreamQuality.allCases {
+            let decision = Self.onQuest(media, PlaybackChoice(quality: quality))
+            let target = decision.videoTarget
+            if quality == .auto || quality == .original {
+                #expect(target == nil)
+                continue
+            }
+            #expect(target?.maxWidth == 3840 && target?.maxHeight == 2160, "\(quality)")
+            #expect(Self.query(decision, media)["MaxWidth"] == "3840")
         }
-        // Neither another language nor a picked track is swapped.
-        #expect(Self.onQuest(Self.withObjects(Self.audio(1, "truehd", channels: 8, isDefault: true), language: "fra"),
-                             PlaybackChoice(quality: .mbps4)).audio?.index == 1)
-        #expect(Self.onQuest(lossless, PlaybackChoice(quality: .mbps4, audioIndex: 1)).audio?.index == 1)
-        #expect(Self.onQuest(lossless, PlaybackChoice(quality: .mbps4, forceAudioConversion: true)).audio?.index == 1)
+    }
+
+    @Test(arguments: [
+        // The level, then what an HEVC server and an H.264 one send of a 4K picture, and of a 1080p one.
+        (LibraryStreamQuality.mbps40, 3840, 3840, 1920, 1920),
+        (.mbps30, 3840, 3840, 1920, 1920),
+        (.mbps20, 3840, 2560, 1920, 1920),
+        (.mbps10, 2560, 1920, 1920, 1920),
+        (.mbps4, 1920, 1280, 1920, 1280),
+        (.mbps1_5, 1280, 1280, 1280, 1280),
+    ])
+    func thePlanSaysWhatSizeTheServerWillSend(quality: LibraryStreamQuality, uhd: Int, uhdH264: Int,
+                                              hd: Int, hdH264: Int) {
+        for (width, height, hevc, h264) in [(3840, 2160, uhd, uhdH264), (1920, 1080, hd, hdH264)] {
+            let decision = Self.onQuest(Self.film(width: width, height: height, audio: [Self.audio(1, "aac")]),
+                                        PlaybackChoice(quality: quality))
+            let target = decision.videoTarget
+            #expect(target?.width == hevc, "\(width) at \(quality)")
+            #expect(target?.h264Width == (h264 < hevc ? h264 : nil), "\(width) at \(quality)")
+            #expect(decision.notes.contains(.videoDownscaled) == (hevc < width))
+            #expect(decision.notes.contains(.videoMayDownscale) == (hevc == width && h264 < width))
+        }
+    }
+
+    @Test func theServersLimitIsAsItsSourceAndMeasurementsSay() {
+        func limit(_ bitrate: Int, _ codec: String = "h264", _ rate: Double = 30) -> Int? {
+            PlaybackPlanner.serverWidthLimit(bitrate: bitrate, codec: codec, frameRate: rate)
+        }
+        // Measured on the dev server.
+        #expect(limit(6_000_000) == 1280 && limit(7_500_000) == 1920 && limit(4_000_000) == 1280)
+        #expect(limit(60_000_000) == nil)
+        // Fewer frames count for more.
+        #expect(limit(6_000_000, "h264", 24) == 1920)
+        #expect(limit(4_000_000, "hevc") == 1920)
+        // Under 2 Mbps the server counts each bit two and a half times.
+        #expect(limit(1_500_000) == 1280)
+    }
+
+    @Test func theLowestLevelsStepTheSoundDownFirst() {
+        let media = Self.film(width: 1920, height: 1080, audio: Self.theatrical)
+        // 4 Mbps of picture: 5.1, and the object track the file has beats encoding one.
+        let poor = Self.onQuest(media, PlaybackChoice(quality: .mbps4))
+        #expect(poor.audio?.index == 2 && poor.substitutedAudio == 1 && poor.audioTarget == nil)
+        #expect(poor.notes.contains(.audioNetwork) && poor.notes.contains(.audioLossy))
+        // 1.5 Mbps: stereo.
+        let worst = Self.onQuest(media, PlaybackChoice(quality: .mbps1_5))
+        #expect(worst.audioTarget == .init(codec: "aac", channels: 2, bitrate: 192_000))
+        #expect(worst.notes.contains(.audioLossy) && worst.notes.contains(.audioDownmixed))
+        #expect(worst.notes.contains(.audioNetwork))
+        // With no lossy track to take, 5.1 AAC.
+        let alone = Self.film(width: 1920, height: 1080, audio: [Self.audio(1, "truehd", channels: 8)])
+        #expect(Self.onQuest(alone, PlaybackChoice(quality: .mbps4)).audioTarget
+            == .init(codec: "aac", channels: 6, bitrate: 384_000))
+        // A track the person picked is converted, never swapped.
+        let picked = Self.onQuest(media, PlaybackChoice(quality: .mbps4, audioIndex: 1))
+        #expect(picked.audio?.index == 1 && picked.audioTarget?.codec == "aac")
+        #expect(picked.notes.contains(.audioNetwork) && picked.notes.contains(.audioLossy))
+        // Another language doesn't stand in.
+        var french = media
+        french.audio[1].language = "fra"
+        #expect(Self.onQuest(french, PlaybackChoice(quality: .mbps4)).audio?.index == 1)
+    }
+
+    @Test func theMeasuredLinkDecidesWhenThereIsOne() {
+        let media = Self.film(width: 1920, height: 1080, audio: Self.theatrical)
+        func sound(_ quality: LibraryStreamQuality, _ link: Int) -> (Int?, String?) {
+            let decision = Self.onQuest(media, PlaybackChoice(quality: quality, linkBitrate: link))
+            return (decision.audio?.index, decision.audioTarget?.codec)
+        }
+        // Plenty of link: a low level keeps everything.
+        #expect(sound(.mbps4, 50_000_000) == (1, "flac"))
+        #expect(sound(.mbps1_5, 50_000_000) == (1, "flac"))
+        // Not for TrueHD (4.1 Mbps as FLAC) beside 4, but the object track fits.
+        #expect(sound(.mbps4, 8_000_000) == (2, nil))
+        #expect(sound(.mbps1_5, 2_000_000) == (1, "aac"))
+        // At 10 Mbps and up it is the picture's bitrate that steps, unless the link is very poor.
+        #expect(sound(.mbps10, 12_000_000) == (1, "flac"))
+        #expect(sound(.mbps10, 4_000_000) == (1, "aac"))
+        #expect(sound(.auto, 200_000_000) == (1, "flac"))
+    }
+
+    @Test func aChosenFormatHoldsWhileTheLinkCarriesIt() {
+        let media = Self.film(width: 1920, height: 1080, audio: Self.theatrical)
+        let unmeasured = Self.onQuest(media, PlaybackChoice(quality: .mbps1_5, audioPreference: .lossless))
+        #expect(unmeasured.audioTarget?.codec == "flac" && unmeasured.preferenceReason == nil)
+        let carried = Self.onQuest(media, PlaybackChoice(quality: .mbps4, audioPreference: .lossless,
+                                                         linkBitrate: 20_000_000))
+        #expect(carried.audioTarget?.codec == "flac" && !carried.notes.contains(.audioNetwork))
+        let short = Self.onQuest(media, PlaybackChoice(quality: .mbps4, audioPreference: .lossless,
+                                                       linkBitrate: 6_000_000))
+        #expect(short.audio?.index == 2 && short.preferenceReason == .network)
+        #expect(short.notes.contains(.audioNetwork) && short.notes.contains(.audioFormatUnavailable))
+        // Where not even stereo would make it fit, the picture gives way instead.
+        let swamped = Self.onQuest(media, PlaybackChoice(quality: .mbps10, audioPreference: .lossless,
+                                                         linkBitrate: 8_000_000))
+        #expect(swamped.audioTarget?.codec == "flac" && swamped.preferenceReason == nil)
+    }
+
+    @Test func objectAudioIsSaidToBeUnavailableRatherThanFaked() {
+        let objects = Self.onQuest(Self.media(audio: Self.theatrical), PlaybackChoice(audioPreference: .objectAudio))
+        #expect(objects.preferenceReason == .noObjectRenderer)
+        #expect(objects.notes.contains(.audioFormatUnavailable) && objects.notes.contains(.objectAudioNotRendered))
+        #expect(objects.audio?.index == 1 && objects.audioTarget?.codec == "flac")
+        let plain = Self.onQuest(Self.media(), PlaybackChoice(audioPreference: .objectAudio))
+        #expect(plain.preferenceReason == .noObjects)
+    }
+
+    @Test func losslessTakesTheLosslessTrackAndSaysWhenThereIsNone() {
+        let disc = [Self.audio(1, "ac3", channels: 6, isDefault: true), Self.audio(2, "truehd", channels: 8)]
+        let decision = Self.onQuest(Self.media(audio: disc), PlaybackChoice(audioPreference: .lossless))
+        #expect(decision.audio?.index == 2 && decision.substitutedAudio == 1)
+        #expect(decision.audioTarget == .init(codec: "flac", channels: 8, bitrate: nil))
+        #expect(decision.preferenceReason == nil)
+        let lossy = Self.onQuest(Self.media(audio: [disc[0]]), PlaybackChoice(audioPreference: .lossless))
+        #expect(lossy.preferenceReason == .sourceLossy && lossy.audioTarget == nil)
+        let picked = Self.onQuest(Self.media(audio: disc), PlaybackChoice(audioIndex: 1, audioPreference: .lossless))
+        #expect(picked.preferenceReason == .trackPicked && picked.audio?.index == 1)
+        var noFLAC = Self.quest3
+        noFLAC.audio.removeAll { $0.codec == "flac" }
+        let none = Self.decide(Self.media(audio: [disc[1]]), PlaybackChoice(audioPreference: .lossless), noFLAC)
+        #expect(none.preferenceReason == .noDecoder)
+    }
+
+    @Test func compressedTakesTheLossyTrackTheFileHas() {
+        let core = [Self.audio(1, "truehd", channels: 8, isDefault: true), Self.audio(2, "ac3", channels: 6)]
+        let decision = Self.onQuest(Self.media(audio: core), PlaybackChoice(audioPreference: .compressed))
+        #expect(decision.audio?.index == 2 && decision.audioTarget == nil && decision.substitutedAudio == 1)
+        #expect(decision.notes.contains(.audioLossy) && decision.notes.contains(.audioDownmixed))
+        #expect(Self.onQuest(Self.media(audio: Self.theatrical), PlaybackChoice(audioPreference: .compressed))
+            .audio?.index == 2)
+        let alone = Self.onQuest(Self.media(audio: [core[0]]), PlaybackChoice(audioPreference: .compressed))
+        #expect(alone.audioTarget == .init(codec: "aac", channels: 6, bitrate: 384_000))
+        #expect(alone.notes.contains(.audioLossy))
+        // A stereo track, a commentary say, doesn't stand in for the film's sound.
+        var commentary = [core[0], Self.audio(3, "aac", channels: 2)]
+        #expect(Self.onQuest(Self.media(audio: commentary), PlaybackChoice(audioPreference: .compressed))
+            .audio?.index == 1)
+        commentary[1] = Self.audio(3, "ac3", channels: 6)
+        commentary[1].name = "Director's Commentary"
+        #expect(Self.onQuest(Self.media(audio: commentary), PlaybackChoice(audioPreference: .compressed))
+            .audio?.index == 1)
+    }
+
+    @Test func aConversionToAACIsFivePointOneAndSaysSo() {
+        let media = Self.media(audio: [Self.audio(1, "truehd", channels: 8)])
+        let decision = Self.onQuest(media, PlaybackChoice(audioPreference: .compressed))
+        #expect(decision.audioTarget?.codec == "aac")
+        #expect(decision.audioTarget?.channels == 6)
+        #expect(decision.audioTarget?.bitrate == 384_000)
+        #expect(decision.notes.contains(.audioDownmixed))
+        #expect(decision.notes.contains(.audioLossy))
+    }
+
+    @Test func surroundIsAPlainFivePointOne() {
+        let seven = Self.onQuest(Self.media(audio: [Self.audio(1, "truehd", channels: 8)]),
+                                 PlaybackChoice(audioPreference: .surround))
+        #expect(seven.audioTarget == .init(codec: "flac", channels: 6, bitrate: nil))
+        #expect(seven.notes.contains(.audioDownmixed) && !seven.notes.contains(.audioLossy))
+        // Objects are left behind, and said to be.
+        let objects = Self.onQuest(Self.media(audio: [Self.theatrical[1]]), PlaybackChoice(audioPreference: .surround))
+        #expect(objects.audioTarget?.channels == 6 && objects.notes.contains(.objectAudioNotRendered))
+        #expect(objects.notes.contains(.audioDownmixed))
+        let disc = [Self.audio(1, "truehd", channels: 8, isDefault: true), Self.audio(2, "ac3", channels: 6)]
+        let core = Self.onQuest(Self.media(audio: disc), PlaybackChoice(audioPreference: .surround))
+        #expect(core.audio?.index == 2 && core.audioTarget == nil)
+        let stereo = Self.onQuest(Self.media(), PlaybackChoice(audioPreference: .surround))
+        #expect(stereo.preferenceReason == .sourceStereo && stereo.audioTarget == nil)
     }
 
     @Test func convertingAnObjectTrackSaysItsRenderingIsLost() {

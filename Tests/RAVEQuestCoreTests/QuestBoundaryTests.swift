@@ -287,7 +287,42 @@ extension QuestPlaybackTests {
         #expect((high["audio"] as? [String: Any])?["targetCodec"] as? String == "flac")
     }
 
+    @Test func thePlanSaysWhichSoundCanBeAskedFor() async throws {
+        StubJellyfin.reset(item: Self.filmItem, spatial: .status(404))
+        let capabilities = try JSONSerialization.jsonObject(with: JSONEncoder().encode(PlaybackPlannerTests.quest3))
+        let plan = try await Self.playback(extra: ["capabilities": capabilities, "audioPreference": "object"])
+        #expect(plan["audioFormat"] as? String == "object")
+        #expect(plan["videoBitrate"] as? Int == 60_000_000)
+        let formats = try #require(plan["audioFormats"] as? [[String: Any]])
+        #expect(formats.compactMap { $0["format"] as? String }
+            == LibraryAudioPreference.allCases.map(\.rawValue))
+        #expect(formats.map { $0["reason"] as? String }
+            == [nil, "no_object_renderer", nil, nil, nil])
+        let streaming = try #require(plan["streaming"] as? [String: Any])
+        #expect(streaming["audioFormatReason"] as? String == "no_object_renderer")
+        #expect((streaming["notes"] as? [String])?.contains("audio_format_unavailable") == true)
+        #expect((streaming["audio"] as? [String: Any])?["bitrate"] as? Int != nil)
+    }
+
     // MARK: - Stall rules across a quality step
+
+    @Test func theMeasuredLinkSkipsLevelsItCannotCarry() async throws {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        func next(_ quality: String, link: Int, sound: Int) async throws -> LibraryStreamQuality? {
+            let decisions = StallDecisions()
+            let base: [String: Any] = ["sessionKey": "player", "playSessionID": "a", "quality": quality,
+                                       "linkBitrate": link, "audioBitrate": sound, "waiting": true]
+            _ = await decisions.update(try Self.stallCommand("started", base), now: start)
+            _ = await decisions.update(try Self.stallCommand("stall", base), now: start.addingTimeInterval(20))
+            return await decisions.update(try Self.stallCommand("stall", base), now: start.addingTimeInterval(27))
+        }
+        // 6 Mbps carries 4 of picture beside 0.8 of sound, not 10.
+        #expect(try await next("auto", link: 6_000_000, sound: 4_500_000) == .mbps4)
+        #expect(try await next("mbps20", link: 30_000_000, sound: 4_500_000) == .mbps10)
+        // At the bottom only the sound is left to give.
+        #expect(try await next("mbps1_5", link: 2_000_000, sound: 4_500_000) == .mbps1_5)
+        #expect(try await next("mbps1_5", link: 1_000_000, sound: 192_000) == nil)
+    }
 
     static func stallCommand(_ operation: String, _ extra: [String: Any]) throws -> Command {
         var value: [String: Any] = ["operation": operation, "quality": "auto", "sourceBitrate": 60_000_000, "hasFrame": true]
