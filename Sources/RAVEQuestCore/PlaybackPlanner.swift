@@ -1,0 +1,368 @@
+import Foundation
+import RAVEMediaCore
+
+/// Chooses how a title reaches this device, from what the device can really
+/// demux, decode and show: the file itself first, then a lossless remux, then
+/// the narrowest conversion (the audio alone, before the picture). Nothing is
+/// dropped or reduced without a reason or a note saying so.
+
+/// What this device can demux, decode and show, as its platform reports it.
+struct DeviceCapabilities: Codable, Sendable, Equatable {
+    struct Video: Codable, Sendable, Equatable {
+        /// Jellyfin's codec name: h264, hevc, vp9, av1, mpeg2video…
+        var codec: String
+        var maxBitDepth: Int
+        var maxWidth: Int
+        var maxHeight: Int
+    }
+    struct Audio: Codable, Sendable, Equatable {
+        /// Jellyfin's codec name, with "dtshd" for the DTS-HD extensions and "pcm" for plain PCM.
+        var codec: String
+        var maxChannels: Int
+    }
+    /// Containers the player reads: mp4, mkv, webm, ts, mpegps, avi…
+    var containers: [String]
+    var video: [Video]
+    var audio: [Audio]
+    /// Dolby Vision profiles with a decoder.
+    var dolbyVision: [Int]?
+    var hdrDisplay: Bool?
+}
+
+/// A file, as far as the choice depends on it.
+struct MediaDescription: Sendable, Equatable {
+    struct Video: Sendable, Equatable {
+        var codec: String
+        var width = 0
+        var height = 0
+        var bitDepth: Int?
+        var pixelFormat: String?
+        /// Jellyfin's VideoRangeType: SDR, HDR10, HLG, DOVI, DOVIWithHDR10…
+        var rangeType = "SDR"
+        var bitrate: Int?
+    }
+    struct Audio: Sendable, Equatable {
+        var index: Int
+        var codec: String
+        var profile: String?
+        var channels = 2
+        var language = ""
+        var name = ""
+        var isDefault = false
+        var isExternal = false
+        /// "DolbyAtmos" or "DTSX" when the track carries objects.
+        var spatialFormat: String?
+    }
+    struct Subtitle: Sendable, Equatable {
+        var index: Int
+        var codec: String
+
+        /// Pictures, not text: only the server can put them on the video.
+        var isImage: Bool {
+            ["pgssub", "pgs", "hdmv_pgs_subtitle", "dvdsub", "dvd_subtitle", "vobsub", "dvbsub", "dvb_subtitle", "xsub"]
+                .contains(codec.lowercased())
+        }
+        var isText: Bool {
+            ["srt", "subrip", "vtt", "webvtt", "ass", "ssa", "mov_text", "tx3g"].contains(codec.lowercased())
+        }
+    }
+    var container = ""
+    var bitrate: Int?
+    var video: Video?
+    var audio: [Audio] = []
+    var subtitles: [Subtitle] = []
+}
+
+struct PlaybackChoice: Sendable {
+    var quality = LibraryStreamQuality.auto
+    var audioIndex: Int?
+    var audioLanguage = ""
+    /// A chosen subtitle track; only a picture track changes the plan.
+    var subtitleIndex: Int?
+    /// Set by the player after the plan it was given failed to play.
+    var forceRemux = false
+    var forceAudioConversion = false
+    var forceVideoConversion = false
+}
+
+enum PlaybackMethod: String, Sendable { case directPlay, remux, audioTranscode, videoTranscode }
+
+/// Why the file isn't played as it is.
+enum ConversionReason: String, Sendable {
+    case container, videoCodec = "video_codec", videoBitDepth = "video_bit_depth", videoChroma = "video_chroma"
+    case videoSize = "video_size", videoRange = "video_range", videoNotRemuxable = "video_not_remuxable"
+    case audioCodec = "audio_codec", audioChannels = "audio_channels", audioExternal = "audio_external"
+    case audioNotRemuxable = "audio_not_remuxable"
+    case bitrateCap = "bitrate_cap", subtitleBurnIn = "subtitle_burn_in", playbackFailed = "playback_failed"
+    case spatialVideo = "spatial_video"
+}
+
+/// What differs from the file as it was made, whether or not it is converted.
+enum PlaybackNote: String, Sendable {
+    case objectAudioNotRendered = "object_audio_not_rendered", dolbyVisionBaseLayer = "dolby_vision_base_layer"
+    case hdrOnSDRDisplay = "hdr_on_sdr_display", hdrConvertedToSDR = "hdr_converted_to_sdr"
+    case audioLossy = "audio_lossy", audioDownmixed = "audio_downmixed", videoDownscaled = "video_downscaled"
+}
+
+struct PlaybackDecision: Sendable {
+    struct VideoTarget: Sendable, Equatable { var codec: String; var maxWidth: Int; var maxHeight: Int; var bitrate: Int }
+    struct AudioTarget: Sendable, Equatable { var codec: String; var channels: Int; var bitrate: Int? }
+    var method: PlaybackMethod
+    var audio: MediaDescription.Audio?
+    /// The audio track's place among the file's own audio tracks, for the player to select.
+    var audioOrdinal: Int?
+    /// Nil when the picture is untouched.
+    var videoTarget: VideoTarget?
+    /// Nil when the audio is untouched.
+    var audioTarget: AudioTarget?
+    var segmentContainer = "mp4"
+    var burnSubtitleIndex: Int?
+    var reasons: [ConversionReason] = []
+    var notes: [PlaybackNote] = []
+}
+
+enum PlaybackPlanner {
+    /// What the server can put into HLS segments without re-encoding, and the player read back.
+    private static let remuxableVideo: Set<String> = ["h264", "hevc", "av1", "vp9", "mpeg2video"]
+    private static let remuxableAudio: Set<String> = ["aac", "ac3", "eac3", "mp3", "flac", "opus", "alac"]
+    private static let transportAudio: Set<String> = ["aac", "ac3", "eac3", "mp3"]
+
+    static func containerName(_ name: String) -> String {
+        switch name {
+        case "mov", "mp4", "m4a", "m4v", "3gp", "3g2", "mj2": "mp4"
+        case "matroska": "mkv"
+        case "mpegts": "ts"
+        case "mpg", "mpeg", "vob": "mpegps"
+        default: name
+        }
+    }
+
+    static func videoCodecName(_ codec: String) -> String {
+        switch codec.lowercased() {
+        case "avc": "h264"
+        case "h265": "hevc"
+        case let other: other
+        }
+    }
+
+    /// The decoder a track needs.
+    static func audioDecoderName(_ track: MediaDescription.Audio) -> String {
+        let codec = track.codec.lowercased()
+        if codec == "dts", track.profile?.uppercased().contains("HD") == true { return "dtshd" }
+        if ["pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_u8"].contains(codec) { return "pcm" }
+        return codec
+    }
+
+    /// Why this device can't decode a track as it is; nil when it can.
+    static func audioProblem(_ track: MediaDescription.Audio, _ capabilities: DeviceCapabilities?) -> ConversionReason? {
+        guard let capabilities else { return nil }
+        let name = audioDecoderName(track)
+        let decoders = capabilities.audio.filter { $0.codec == name }
+        if decoders.isEmpty { return .audioCodec }
+        return decoders.contains { $0.maxChannels >= track.channels } ? nil : .audioChannels
+    }
+
+    private static func videoProblems(_ video: MediaDescription.Video, _ capabilities: DeviceCapabilities?) -> [ConversionReason] {
+        guard let capabilities else { return [] }
+        var problems: [ConversionReason] = []
+        let decoders = capabilities.video.filter { $0.codec == videoCodecName(video.codec) }
+        if decoders.isEmpty { return [.videoCodec] }
+        let format = video.pixelFormat?.lowercased() ?? ""
+        if format.contains("422") || format.contains("444") { problems.append(.videoChroma) }
+        let depth = video.bitDepth ?? (format.contains("10") ? 10 : format.contains("12") ? 12 : 8)
+        if !decoders.contains(where: { $0.maxBitDepth >= depth }) { problems.append(.videoBitDepth) }
+        let fits = decoders.contains {
+            (video.width <= $0.maxWidth && video.height <= $0.maxHeight)
+                || (video.width <= $0.maxHeight && video.height <= $0.maxWidth)
+        }
+        if !fits { problems.append(.videoSize) }
+        // Profile 5 has no picture a non-Dolby decoder can show.
+        if video.rangeType == "DOVI", capabilities.dolbyVision?.contains(5) != true { problems.append(.videoRange) }
+        return problems
+    }
+
+    /// The asked-for track, else the preferred language, else the file's default.
+    static func selectAudio(_ tracks: [MediaDescription.Audio], index: Int?, language: String) -> MediaDescription.Audio? {
+        if let index, let track = tracks.first(where: { $0.index == index }) { return track }
+        if !language.isEmpty {
+            let spoken = tracks.filter { $0.language.caseInsensitiveCompare(language) == .orderedSame }
+            if let track = spoken.first(where: \.isDefault) ?? spoken.first { return track }
+        }
+        return tracks.first(where: \.isDefault) ?? tracks.first
+    }
+
+    static func decide(_ media: MediaDescription, capabilities: DeviceCapabilities?,
+                       choice: PlaybackChoice) -> PlaybackDecision {
+        let video = media.video
+        let audio = selectAudio(media.audio, index: choice.audioIndex, language: choice.audioLanguage)
+        let burn = choice.subtitleIndex.flatMap { index in
+            media.subtitles.first { $0.index == index && $0.isImage }?.index
+        }
+
+        var container: [ConversionReason] = []
+        if let capabilities, !media.container.isEmpty,
+           !media.container.lowercased().split(separator: ",").contains(where: {
+               capabilities.containers.contains(containerName(String($0)))
+           }) {
+            container.append(.container)
+        }
+        if choice.forceRemux { container.append(.playbackFailed) }
+        if audio?.isExternal == true { container.append(.audioExternal) }
+
+        var picture = video.map { videoProblems($0, capabilities) } ?? []
+        let capped = choice.quality.caps(sourceBitrate: media.bitrate)
+        if capped { picture.append(.bitrateCap) }
+        if burn != nil { picture.append(.subtitleBurnIn) }
+        if choice.forceVideoConversion { picture.append(.playbackFailed) }
+
+        var sound: [ConversionReason] = []
+        if let audio, let problem = audioProblem(audio, capabilities) { sound.append(problem) }
+        if choice.forceAudioConversion, audio != nil { sound.append(.playbackFailed) }
+
+        let converting = !(container.isEmpty && picture.isEmpty && sound.isEmpty)
+        let sourceCodec = video.map { videoCodecName($0.codec) } ?? ""
+        // A picture that can't go into HLS as it is has to be converted once anything else is.
+        if converting, picture.isEmpty, video != nil, !remuxableVideo.contains(sourceCodec) {
+            picture.append(.videoNotRemuxable)
+        }
+        let segments = picture.isEmpty && sourceCodec == "mpeg2video" ? "ts" : "mp4"
+
+        var decision = PlaybackDecision(method: .directPlay, audio: audio)
+        decision.audioOrdinal = audio.flatMap { track in
+            media.audio.filter { !$0.isExternal }.firstIndex { $0.index == track.index }
+        }
+        decision.segmentContainer = segments
+        decision.burnSubtitleIndex = burn
+
+        if converting, let audio {
+            let carried = segments == "ts" ? transportAudio : remuxableAudio
+            let codec = audio.codec.lowercased()
+            let copyable = carried.contains(codec)
+            // A lossy track goes under a cap as it is: encoding it again only loses
+            // more. A lossless one would not fit.
+            let tooBig = capped && !["aac", "ac3", "eac3", "mp3", "opus"].contains(codec)
+            if !sound.isEmpty || !copyable || tooBig {
+                decision.audioTarget = audioTarget(audio, capabilities: capabilities, capped: capped, segments: segments)
+                if sound.isEmpty, !capped { sound.append(.audioNotRemuxable) }
+            }
+        }
+        if !picture.isEmpty, let video {
+            decision.videoTarget = videoTarget(video, media: media, capabilities: capabilities,
+                                               quality: capped ? choice.quality : nil)
+        }
+
+        decision.method = !picture.isEmpty ? .videoTranscode : !sound.isEmpty ? .audioTranscode
+            : converting ? .remux : .directPlay
+        decision.reasons = (container + picture + sound).reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+        decision.notes = notes(media, decision, capabilities: capabilities)
+        return decision
+    }
+
+    /// Lossless where the device can decode it, so nothing is lost a second
+    /// time; AAC when the person chose a bandwidth cap.
+    private static func audioTarget(_ track: MediaDescription.Audio, capabilities: DeviceCapabilities?,
+                                    capped: Bool, segments: String) -> PlaybackDecision.AudioTarget {
+        func channels(_ codec: String, default fallback: Int) -> Int {
+            let decoder = capabilities?.audio.filter { $0.codec == codec }.map(\.maxChannels).max()
+            return min(max(1, track.channels), decoder ?? fallback)
+        }
+        let lossless = capabilities == nil || capabilities?.audio.contains { $0.codec == "flac" } == true
+        if !capped, lossless, segments == "mp4" {
+            return .init(codec: "flac", channels: channels("flac", default: 8), bitrate: nil)
+        }
+        let count = channels("aac", default: 6)
+        return .init(codec: "aac", channels: count, bitrate: count > 6 ? 512_000 : count > 2 ? 384_000 : 256_000)
+    }
+
+    private static func videoTarget(_ video: MediaDescription.Video, media: MediaDescription,
+                                    capabilities: DeviceCapabilities?,
+                                    quality: LibraryStreamQuality?) -> PlaybackDecision.VideoTarget {
+        let decoder = capabilities?.video.filter { $0.codec == "h264" }
+        var width = video.width > 0 ? video.width : 3840
+        var height = video.height > 0 ? video.height : 2160
+        width = min(width, decoder?.map(\.maxWidth).max() ?? width)
+        height = min(height, decoder?.map(\.maxHeight).max() ?? height)
+        if let quality, let maxWidth = quality.maxWidth, let maxHeight = quality.maxHeight, let cap = quality.maxBitrate {
+            return .init(codec: "h264", maxWidth: min(width, maxWidth), maxHeight: min(height, maxHeight),
+                         bitrate: max(500_000, cap - 640_000))
+        }
+        // No cap was asked for: enough H.264 to stand in for the source.
+        let source = video.bitrate ?? media.bitrate ?? 0
+        let efficient = ["hevc", "av1", "vp9"].contains(videoCodecName(video.codec))
+        let pixels = width * height
+        let floor = pixels > 2560 * 1440 ? 40_000_000 : pixels > 1920 * 1080 ? 24_000_000
+            : pixels > 1280 * 720 ? 12_000_000 : pixels > 854 * 480 ? 6_000_000 : 3_000_000
+        let scaled = Int(Double(source) * (efficient ? 1.7 : 1.2))
+        return .init(codec: "h264", maxWidth: width, maxHeight: height, bitrate: min(80_000_000, max(floor, scaled)))
+    }
+
+    private static func notes(_ media: MediaDescription, _ decision: PlaybackDecision,
+                              capabilities: DeviceCapabilities?) -> [PlaybackNote] {
+        var notes: [PlaybackNote] = []
+        if let audio = decision.audio {
+            let objects = audio.spatialFormat.map { !$0.isEmpty && $0 != "None" } ?? false
+            if objects || audio.profile?.contains("Atmos") == true || audio.profile?.contains("DTS:X") == true {
+                notes.append(.objectAudioNotRendered)
+            }
+            if let target = decision.audioTarget {
+                if target.codec == "aac" { notes.append(.audioLossy) }
+                if target.channels < audio.channels { notes.append(.audioDownmixed) }
+            }
+        }
+        if let video = media.video {
+            let range = video.rangeType
+            let hdr = range != "SDR" && range != "Unknown" && !range.isEmpty
+            if let target = decision.videoTarget {
+                if hdr { notes.append(.hdrConvertedToSDR) }
+                if target.maxWidth < video.width || target.maxHeight < video.height { notes.append(.videoDownscaled) }
+            } else if let capabilities, hdr {
+                if range.hasPrefix("DOVIWith"), capabilities.dolbyVision?.isEmpty != false {
+                    notes.append(.dolbyVisionBaseLayer)
+                }
+                if capabilities.hdrDisplay == false { notes.append(.hdrOnSDRDisplay) }
+            }
+        }
+        return notes
+    }
+
+    /// The stream parameters that ask Jellyfin for exactly this conversion.
+    static func query(_ decision: PlaybackDecision, media: MediaDescription) -> [URLQueryItem] {
+        var items: [URLQueryItem] = []
+        func add(_ name: String, _ value: String) { items.append(URLQueryItem(name: name, value: value)) }
+        add("SegmentContainer", decision.segmentContainer)
+        if let target = decision.videoTarget {
+            add("VideoCodec", target.codec)
+            add("AllowVideoStreamCopy", "false")
+            add("VideoBitrate", String(target.bitrate))
+            add("MaxWidth", String(target.maxWidth))
+            add("MaxHeight", String(target.maxHeight))
+        } else if let video = media.video {
+            add("VideoCodec", videoCodecName(video.codec))
+            add("AllowVideoStreamCopy", "true")
+            // A floor, so a server that declines to copy still keeps the picture:
+            // without a video bitrate Jellyfin encodes it a few hundred pixels wide.
+            add("VideoBitrate", "200000000")
+            if video.width > 0, video.height > 0 {
+                add("MaxWidth", String(video.width))
+                add("MaxHeight", String(video.height))
+            }
+        }
+        if let audio = decision.audio {
+            add("AudioStreamIndex", String(audio.index))
+            if let target = decision.audioTarget {
+                add("AudioCodec", target.codec)
+                add("AllowAudioStreamCopy", "false")
+                add("TranscodingMaxAudioChannels", String(target.channels))
+                if let bitrate = target.bitrate { add("AudioBitrate", String(bitrate)) }
+            } else {
+                add("AudioCodec", audio.codec.lowercased())
+                add("AllowAudioStreamCopy", "true")
+            }
+        }
+        if let index = decision.burnSubtitleIndex {
+            add("SubtitleStreamIndex", String(index))
+            add("SubtitleMethod", "Encode")
+        }
+        return items
+    }
+}

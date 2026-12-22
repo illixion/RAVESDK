@@ -52,6 +52,14 @@ struct Command: Decodable, Sendable {
     var watchedAt: Double?
     var segments: [LibraryMediaSegment]?
     var currentTime: Double?
+    /// What the device can decode; without it every file is assumed to play.
+    var capabilities: DeviceCapabilities?
+    var audioIndex: Int?
+    var audioLanguage: String?
+    var subtitleIndex: Int?
+    var forceRemux: Bool?
+    var forceAudioConversion: Bool?
+    var forceVideoConversion: Bool?
     var stashKey: String?
     var page: Int?
     var duration: Double?
@@ -128,6 +136,15 @@ private struct Stream: Codable, Sendable {
     let DisplayTitle: String?
     let IsDefault: Bool?
     let IsForced: Bool?
+    let Title: String?
+    let Profile: String?
+    let BitDepth: Int?
+    let BitRate: Int?
+    let PixelFormat: String?
+    let VideoRangeType: String?
+    let Channels: Int?
+    let IsExternal: Bool?
+    let AudioSpatialFormat: String?
 }
 private struct Page: Decodable { let Items: [Item]; let TotalRecordCount: Int? }
 private struct SegmentPage: Decodable { let Items: [Segment]? }
@@ -536,12 +553,82 @@ private func segments(_ c: Command, client: JellyfinHTTP) async throws -> [Strin
     }]
 }
 
+private func description(of source: Source) -> MediaDescription {
+    let streams = source.MediaStreams ?? []
+    let picture = streams.first { $0.Type == "Video" }
+    return MediaDescription(
+        container: source.Container ?? "",
+        bitrate: source.Bitrate,
+        video: picture.map {
+            .init(codec: $0.Codec ?? "", width: $0.Width ?? 0, height: $0.Height ?? 0, bitDepth: $0.BitDepth,
+                  pixelFormat: $0.PixelFormat, rangeType: $0.VideoRangeType ?? "SDR", bitrate: $0.BitRate)
+        },
+        audio: streams.filter { $0.Type == "Audio" }.compactMap { track in
+            guard let index = track.Index else { return nil }
+            return .init(index: index, codec: track.Codec ?? "", profile: track.Profile, channels: track.Channels ?? 2,
+                         language: track.Language ?? "", name: track.DisplayTitle ?? track.Title ?? track.Language ?? "Audio",
+                         isDefault: track.IsDefault ?? false, isExternal: track.IsExternal ?? false,
+                         spatialFormat: track.AudioSpatialFormat == "None" ? nil : track.AudioSpatialFormat)
+        },
+        subtitles: streams.filter { $0.Type == "Subtitle" }.compactMap { track in
+            track.Index.map { .init(index: $0, codec: track.Codec ?? "") }
+        })
+}
+
+private func audioTracksJSON(_ media: MediaDescription, capabilities: DeviceCapabilities?) -> [[String: Any]] {
+    let embedded = media.audio.filter { !$0.isExternal }
+    return media.audio.map { track in
+        var value: [String: Any] = [
+            "index": track.index, "name": track.name, "language": track.language, "codec": track.codec,
+            "profile": track.profile ?? "", "channels": track.channels, "default": track.isDefault,
+            // Whether the device can decode it from the file as it is.
+            "supported": !track.isExternal && PlaybackPlanner.audioProblem(track, capabilities) == nil,
+        ]
+        if let ordinal = embedded.firstIndex(where: { $0.index == track.index }) { value["ordinal"] = ordinal }
+        if let spatial = track.spatialFormat { value["spatialFormat"] = spatial }
+        return value
+    }
+}
+
+/// What is being played and what is being converted, for the player to show.
+private func streamingJSON(_ decision: PlaybackDecision, media: MediaDescription) -> [String: Any] {
+    var value: [String: Any] = [
+        "method": decision.method.rawValue,
+        "reasons": decision.reasons.map(\.rawValue),
+        "notes": decision.notes.map(\.rawValue),
+    ]
+    if let video = media.video {
+        var picture: [String: Any] = ["codec": video.codec, "width": video.width, "height": video.height,
+                                      "bitDepth": video.bitDepth ?? 8, "range": video.rangeType,
+                                      "converted": decision.videoTarget != nil]
+        if let target = decision.videoTarget {
+            picture["targetCodec"] = target.codec
+            picture["targetWidth"] = target.maxWidth
+            picture["targetHeight"] = target.maxHeight
+            picture["targetBitrate"] = target.bitrate
+        }
+        value["video"] = picture
+    }
+    if let audio = decision.audio {
+        var sound: [String: Any] = ["index": audio.index, "codec": audio.codec, "profile": audio.profile ?? "",
+                                    "channels": audio.channels, "converted": decision.audioTarget != nil]
+        if let target = decision.audioTarget {
+            sound["targetCodec"] = target.codec
+            sound["targetChannels"] = target.channels
+        }
+        value["audio"] = sound
+    }
+    if let index = decision.burnSubtitleIndex { value["subtitleBurnIn"] = index }
+    return value
+}
+
 /// A plan for one server stream: its URL, its own play session id, and what the
 /// player needs to know about it.
 private func playback(_ c: Command, client: JellyfinHTTP) async throws -> [String: Any] {
     let user = try requireID(c.userID), itemID = try requireID(c.itemID)
     let item = try JSONDecoder().decode(Item.self, from: await client.data("Users/\(user)/Items/\(itemID)"))
     guard let source = item.MediaSources?.first else { throw CoreFailure.noSource }
+    let media = description(of: source)
     let video = source.MediaStreams?.first { $0.Type == "Video" }
     let quality = c.quality ?? .auto
     let session = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -554,6 +641,7 @@ private func playback(_ c: Command, client: JellyfinHTTP) async throws -> [Strin
         "authorization": c.authorization ?? "", "name": item.Name ?? "Untitled", "sourceID": source.Id,
         "playSessionID": session, "quality": quality.rawValue, "position": c.position ?? resume,
         "runtimeSeconds": seconds(item.RunTimeTicks),
+        "audioTracks": audioTracksJSON(media, capabilities: c.capabilities),
     ]
     // A spatial video (MV-HEVC, from a Vision Pro or iPhone) decodes here
     // as its left eye only. The plugin streams it side by side instead,
@@ -570,23 +658,29 @@ private func playback(_ c: Command, client: JellyfinHTTP) async throws -> [Strin
         plan["spatialVideo"] = true
         plan["playMethod"] = "Transcode"
         plan["transcoding"] = true
+        plan["streaming"] = ["method": PlaybackMethod.videoTranscode.rawValue,
+                             "reasons": [ConversionReason.spatialVideo.rawValue], "notes": [String]()] as [String: Any]
         return plan
     }
-    let capped = quality.caps(sourceBitrate: source.Bitrate)
+    let choice = PlaybackChoice(quality: quality, audioIndex: c.audioIndex, audioLanguage: c.audioLanguage ?? "",
+                                subtitleIndex: c.subtitleIndex, forceRemux: c.forceRemux ?? false,
+                                forceAudioConversion: c.forceAudioConversion ?? false,
+                                forceVideoConversion: c.forceVideoConversion ?? false)
+    let decision = PlaybackPlanner.decide(media, capabilities: c.capabilities, choice: choice)
+    let direct = decision.method == .directPlay
     let path: String
-    if capped {
-        path = "Videos/\(itemID)/master.m3u8"
-        query += [URLQueryItem(name: "VideoCodec", value: "h264"), URLQueryItem(name: "AudioCodec", value: "aac"),
-                  URLQueryItem(name: "MaxStreamingBitrate", value: String(quality.maxBitrate!)),
-                  URLQueryItem(name: "MaxWidth", value: String(quality.maxWidth!)),
-                  URLQueryItem(name: "MaxHeight", value: String(quality.maxHeight!))]
-    } else {
+    if direct {
         path = "Videos/\(itemID)/stream"
         query.append(URLQueryItem(name: "static", value: "true"))
+    } else {
+        path = "Videos/\(itemID)/master.m3u8"
+        query += PlaybackPlanner.query(decision, media: media)
     }
     let subtitles = (source.MediaStreams ?? []).filter { $0.Type == "Subtitle" }.map { track -> [String: Any] in
-        let playable = ["srt", "subrip", "vtt", "webvtt", "ass", "ssa", "mov_text", "tx3g"].contains(track.Codec ?? "")
-        return ["index": track.Index ?? -1, "name": track.DisplayTitle ?? track.Language ?? "Subtitle", "playable": playable,
+        let kind = MediaDescription.Subtitle(index: track.Index ?? -1, codec: track.Codec ?? "")
+        return ["index": kind.index, "name": track.DisplayTitle ?? track.Language ?? "Subtitle",
+                // Text is drawn by the player; pictures have to be burned into the video.
+                "playable": kind.isText, "burnIn": kind.isImage,
                 "forced": track.IsForced ?? false, "language": track.Language ?? ""]
     }
     plan["url"] = client.request(path, query: query).url!.absoluteString
@@ -596,8 +690,11 @@ private func playback(_ c: Command, client: JellyfinHTTP) async throws -> [Strin
     plan["bitrate"] = source.Bitrate ?? 0
     plan["stereo"] = item.Video3DFormat ?? "Mono"
     plan["subtitles"] = subtitles
-    plan["playMethod"] = capped ? "Transcode" : "DirectPlay"
-    plan["transcoding"] = capped
+    plan["playMethod"] = direct ? "DirectPlay" : decision.method == .remux ? "DirectStream" : "Transcode"
+    plan["transcoding"] = !direct
+    plan["streaming"] = streamingJSON(decision, media: media)
+    if let audio = decision.audio { plan["audioIndex"] = audio.index }
+    if let ordinal = decision.audioOrdinal { plan["audioOrdinal"] = ordinal }
     return plan
 }
 

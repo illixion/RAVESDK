@@ -57,6 +57,18 @@ struct QuestLiveJellyfinTests {
         let box = try #require(items(collections).first?["id"] as? String)
         #expect(!items(try await run("browse", ["parentID": box, "recursive": false])).isEmpty)
 
+        // DTS-HD with no DTS decoder: the server copies the picture and converts the sound alone.
+        if let dts = items(movies).first(where: { ($0["name"] as? String)?.hasPrefix("DTS Cut") == true })?["id"] as? String {
+            let capabilities = try JSONSerialization.jsonObject(with: JSONEncoder().encode(PlaybackPlannerTests.headset))
+            let converted = try await run("playback", ["itemID": dts, "capabilities": capabilities])
+            #expect((converted["streaming"] as? [String: Any])?["method"] as? String == "audioTranscode")
+            var request = URLRequest(url: try #require(URL(string: converted["url"] as? String ?? "")))
+            request.setValue(base["authorization"] as? String, forHTTPHeaderField: "Authorization")
+            let playlist = String(decoding: try await URLSession.shared.data(for: request).0, as: UTF8.self)
+            #expect(playlist.contains("hvc1") && playlist.contains("fLaC"), "\(playlist)")
+            _ = try await run("stopEncoding", ["playSessionID": converted["playSessionID"] ?? ""])
+        }
+
         // A movie the run may change: restored below.
         let target = try #require(items(movies).first {
             ($0["name"] as? String)?.hasPrefix("Caption") == true

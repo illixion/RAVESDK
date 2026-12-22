@@ -150,7 +150,9 @@ struct QuestPlaybackTests {
         let url = try #require(URLComponents(string: urlText))
         #expect(url.path == "/Videos/\(Self.item)/master.m3u8")
         let query = Dictionary(uniqueKeysWithValues: (url.queryItems ?? []).map { ($0.name, $0.value ?? "") })
-        #expect(query["MaxStreamingBitrate"] == "10000000")
+        // Jellyfin's HLS endpoint ignores MaxStreamingBitrate; it needs VideoBitrate.
+        #expect(query["VideoBitrate"] == "9360000")
+        #expect(query["AllowVideoStreamCopy"] == "false")
         #expect(query["MaxWidth"] == "1920")
         #expect(query["MaxHeight"] == "1080")
         #expect(query["VideoCodec"] == "h264")
