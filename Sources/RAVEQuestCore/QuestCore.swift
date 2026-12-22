@@ -300,29 +300,11 @@ actor StallDecisions {
             state.lastStep = now
             state.monitor.noteStepped(at: now)
             sessions[key] = state
-            return Self.step(c)
+            return LibraryStreamQuality.stepDown(from: c.quality, sourceBitrate: c.sourceBitrate,
+                                                 linkBitrate: c.linkBitrate, soundBitrate: c.audioBitrate)
         }
         sessions[key] = state
         return nil
-    }
-
-    /// The level to fall to. Where the link was measured it has to carry the
-    /// picture and the sound together, so levels that can't are passed over;
-    /// at the bottom, the same level is asked for again with less sound.
-    private static func step(_ c: Command) -> LibraryStreamQuality? {
-        let next = LibraryStreamQuality.stepDown(from: c.quality, sourceBitrate: c.sourceBitrate)
-        guard let link = c.linkBitrate, link > 0, let sound = c.audioBitrate else { return next }
-        let usable = link / 5 * 4
-        guard var level = next else {
-            let video = c.quality?.maxBitrate ?? c.sourceBitrate ?? 0
-            return sound > PlaybackPlanner.stereoCeiling && video + sound > usable ? c.quality : nil
-        }
-        let least = min(sound, PlaybackPlanner.surroundCeiling)
-        while (level.maxBitrate ?? 0) + least > usable,
-              let lower = LibraryStreamQuality.stepDown(from: level, sourceBitrate: c.sourceBitrate) {
-            level = lower
-        }
-        return level
     }
 }
 

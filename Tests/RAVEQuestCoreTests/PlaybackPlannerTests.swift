@@ -236,7 +236,7 @@ struct PlaybackPlannerTests {
             let decision = Self.onQuest(media, PlaybackChoice(quality: quality))
             #expect(decision.audioTarget == .init(codec: "flac", channels: channels, bitrate: nil), "\(codec) at \(quality)")
             #expect(!decision.notes.contains(.audioLossy) && !decision.notes.contains(.audioDownmixed))
-            #expect(Self.query(decision, media)["VideoBitrate"] == String(quality.maxBitrate!))
+            #expect(Self.query(decision, media)["VideoBitrate"] == String(quality.videoBitrate!))
         }
     }
 
@@ -297,7 +297,7 @@ struct PlaybackPlannerTests {
 
     @Test func theServersLimitIsAsItsSourceAndMeasurementsSay() {
         func limit(_ bitrate: Int, _ codec: String = "h264", _ rate: Double = 30) -> Int? {
-            PlaybackPlanner.serverWidthLimit(bitrate: bitrate, codec: codec, frameRate: rate)
+            LibraryServerPicture.widthLimit(videoBitrate: bitrate, codec: codec, frameRate: rate)
         }
         // Measured on the dev server.
         #expect(limit(6_000_000) == 1280 && limit(7_500_000) == 1920 && limit(4_000_000) == 1280)
