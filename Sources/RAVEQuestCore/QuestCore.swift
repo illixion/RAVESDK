@@ -1,24 +1,23 @@
 import Foundation
-import Dispatch
 import RAVEMediaCore
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
-#if os(Android)
-import Android
-#elseif os(Linux)
-import Glibc
-#else
-import Darwin
-#endif
 
 // A small, versioned UTF-8 JSON boundary keeps JNI independent of Swift's ABI.
 // Calls run on the Android worker executor, never on its UI or OpenXR thread.
-private struct Command: Decodable, Sendable {
+// The envelope, the deadline and the C entry points are in QuestBoundary.swift.
+struct Command: Decodable, Sendable {
     var protocolVersion: Int?
     let operation: String
+    /// Echoed back, so the caller can match a reply to its request.
+    var requestID: String?
+    /// Overrides the operation's overall deadline.
+    var deadlineMillis: Int?
     var server: String?
     var authorization: String?
+    /// Overrides the device id read from `authorization`.
+    var deviceID: String?
     var userID: String?
     var itemID: String?
     var username: String?
@@ -28,6 +27,10 @@ private struct Command: Decodable, Sendable {
     var position: Double?
     var paused: Bool?
     var playSessionID: String?
+    /// The player's own playback, which outlives the server streams it plays through.
+    var sessionKey: String?
+    var playMethod: String?
+    var transcoding: Bool?
     var sourceID: String?
     var trackIndex: Int?
     var waiting: Bool?
@@ -36,15 +39,36 @@ private struct Command: Decodable, Sendable {
     var startIndex: Int?
     var limit: Int?
     var parentID: String?
+    var seriesID: String?
+    var seasonID: String?
     var itemType: String?
+    var itemTypes: [String]?
+    var recursive: Bool?
+    var sortBy: String?
+    var sortDescending: Bool?
     var favorite: Bool?
     var played: Bool?
+    /// When an offline position was recorded, as seconds since 1970.
+    var watchedAt: Double?
     var segments: [LibraryMediaSegment]?
     var currentTime: Double?
     var stashKey: String?
     var page: Int?
     var duration: Double?
     var controlsVisible: Bool?
+
+    /// How long the whole command may take, in milliseconds.
+    var deadline: Int {
+        if let deadlineMillis { return min(max(deadlineMillis, 50), 600_000) }
+        return switch operation {
+        case "health", "parseSubtitles", "skip", "stall", "seekGrace": 5_000
+        case "started", "progress", "stopped", "stopEncoding": 15_000
+        case "home": 45_000
+        case "playback": 60_000
+        case "subtitles", "subtitleFile": 120_000
+        default: 30_000
+        }
+    }
 }
 private struct Item: Decodable, Sendable {
     let Id: String
@@ -60,16 +84,25 @@ private struct Item: Decodable, Sendable {
     let DateCreated: String?
     let SeriesName: String?
     let SeriesId: String?
+    let SeasonId: String?
     let ParentIndexNumber: Int?
     let IndexNumber: Int?
     let ImageTags: [String: String]?
+    let SeriesPrimaryImageTag: String?
+    let BackdropImageTags: [String]?
     let CanDownload: Bool?
     let Chapters: [Chapter]?
+    let Genres: [String]?
+    let CommunityRating: Double?
+    let OfficialRating: String?
+    let ChildCount: Int?
 
     private enum CodingKeys: String, CodingKey {
         case Id, Name, RunTimeTicks, Video3DFormat, UserData, MediaSources
         case itemType = "Type"
-        case ParentId, Overview, ProductionYear, DateCreated, SeriesName, SeriesId, ParentIndexNumber, IndexNumber, ImageTags, CanDownload, Chapters
+        case ParentId, Overview, ProductionYear, DateCreated, SeriesName, SeriesId, SeasonId, ParentIndexNumber
+        case IndexNumber, ImageTags, SeriesPrimaryImageTag, BackdropImageTags, CanDownload, Chapters
+        case Genres, CommunityRating, OfficialRating, ChildCount
     }
 }
 private struct UserData: Codable, Sendable {
@@ -77,6 +110,7 @@ private struct UserData: Codable, Sendable {
     let Played: Bool?
     let IsFavorite: Bool?
     let LastPlayedDate: String?
+    let UnplayedItemCount: Int?
 }
 private struct Source: Codable, Sendable {
     let Id: String
@@ -103,6 +137,12 @@ private struct Segment: Decodable {
     let EndTicks: Int64?
 }
 private struct Chapter: Decodable { let Name: String?; let StartPositionTicks: Int64? }
+private struct AuthResult: Decodable {
+    struct User: Decodable { let Id: String; let Name: String? }
+    let User: User
+    let AccessToken: String
+    let ServerId: String?
+}
 /// The Convolution plugin's answer for spatial video (GET Spatial/{id}).
 private struct SpatialStream: Decodable {
     let spatial: Bool
@@ -113,39 +153,81 @@ private struct SpatialStream: Decodable {
     let bitsPerSecond: Int?
 }
 private struct StashResponse<Value: Decodable>: Decodable { let data: Value }
-private enum CoreFailure: Error { case invalidCommand, noSource, downloadsForbidden }
 
-private func json(_ object: Any) throws -> String {
-    let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-    return String(decoding: data, as: UTF8.self)
-}
+/// What an item list carries: enough to draw a card and its detail page.
+private let itemFields = "MediaSources,MediaStreams,Overview,ImageTags,DateCreated,ProductionYear,SeriesName,ParentId,ParentIndexNumber,IndexNumber,DatePlayed,CanDownload,Genres,ChildCount"
+private let browsableTypes: Set<String> = ["Movie", "Series", "Season", "Episode", "BoxSet"]
+private let sortKeys: Set<String> = ["SortName", "DateCreated", "PremiereDate", "DatePlayed", "ProductionYear",
+                                     "CommunityRating", "SeriesSortName,ParentIndexNumber,IndexNumber"]
+
+private func seconds(_ ticks: Int64?) -> Double { Double(ticks ?? 0) / 10_000_000 }
+
 private func itemJSON(_ item: Item) -> [String: Any] {
-    ["id": item.Id, "name": item.Name ?? "Untitled",
-     "position": Double(item.UserData?.PlaybackPositionTicks ?? 0) / 10_000_000,
-     "duration": Double(item.RunTimeTicks ?? 0) / 10_000_000,
-     "stereo": item.Video3DFormat ?? "Mono", "type": item.itemType ?? "Movie",
-     "overview": item.Overview ?? "", "year": item.ProductionYear ?? 0,
-     "dateCreated": item.DateCreated ?? "", "series": item.SeriesName ?? "",
-     "seriesID": item.SeriesId ?? "", "season": item.ParentIndexNumber ?? 0, "episode": item.IndexNumber ?? 0,
-     "played": item.UserData?.Played ?? false, "favorite": item.UserData?.IsFavorite ?? false,
-     "lastPlayed": item.UserData?.LastPlayedDate ?? "",
-     "canDownload": item.CanDownload ?? false,
-     "parentID": item.ParentId ?? "",
-     "hasPoster": item.ImageTags?["Primary"] != nil] as [String: Any]
+    var value: [String: Any] = [
+        "id": item.Id, "name": item.Name ?? "Untitled",
+        "position": seconds(item.UserData?.PlaybackPositionTicks),
+        "duration": seconds(item.RunTimeTicks),
+        "stereo": item.Video3DFormat ?? "Mono", "type": item.itemType ?? "Movie",
+        "overview": item.Overview ?? "", "year": item.ProductionYear ?? 0,
+        "dateCreated": item.DateCreated ?? "", "series": item.SeriesName ?? "",
+        "seriesID": item.SeriesId ?? "", "seasonID": item.SeasonId ?? "",
+        "season": item.ParentIndexNumber ?? 0, "episode": item.IndexNumber ?? 0,
+        "played": item.UserData?.Played ?? false, "favorite": item.UserData?.IsFavorite ?? false,
+        "lastPlayed": item.UserData?.LastPlayedDate ?? "",
+        "canDownload": item.CanDownload ?? false,
+        "parentID": item.ParentId ?? "",
+        "hasPoster": item.ImageTags?["Primary"] != nil,
+        "childCount": item.ChildCount ?? 0, "unplayedCount": item.UserData?.UnplayedItemCount ?? 0,
+        "genres": item.Genres ?? [],
+    ]
+    // A season is numbered by its own index, not by its parent's.
+    if item.itemType == "Season" { value["season"] = item.IndexNumber ?? 0 }
+    if let tag = item.ImageTags?["Primary"] { value["imageTag"] = tag }
+    if let tag = item.SeriesPrimaryImageTag { value["seriesImageTag"] = tag }
+    if let tag = item.BackdropImageTags?.first { value["backdropTag"] = tag }
+    if let rating = item.CommunityRating { value["communityRating"] = rating }
+    if let rating = item.OfficialRating { value["officialRating"] = rating }
+    return value
 }
-private actor StallDecisions {
+
+/// Jellyfin writes seven fraction digits, which `ISO8601DateFormatter` refuses.
+func jellyfinDate(_ text: String?) -> Date? {
+    guard var text else { return nil }
+    if let dot = text.firstIndex(of: ".") {
+        let rest = text[text.index(after: dot)...]
+        let zone = rest.firstIndex { !$0.isNumber } ?? rest.endIndex
+        text = String(text[..<dot]) + String(rest[zone...])
+    }
+    return ISO8601DateFormatter().date(from: text)
+}
+
+/// Stall state per player session, so the settle time after a quality step
+/// holds across the new server stream, which in turn gets its own startup
+/// allowance.
+actor StallDecisions {
     static let shared = StallDecisions()
-    private struct State { var monitor = StreamStallMonitor(); let started = Date(); var lastStep = Date.distantPast }
+    private struct State {
+        var monitor = StreamStallMonitor()
+        var stream: String
+        var streamStarted: Date
+        var lastStep = Date.distantPast
+    }
     private var sessions: [String: State] = [:]
-    func update(_ c: Command) -> LibraryStreamQuality? {
-        let key = c.playSessionID ?? ""
+
+    func update(_ c: Command, now: Date = Date()) -> LibraryStreamQuality? {
+        let key = c.sessionKey ?? c.playSessionID ?? ""
+        let stream = c.playSessionID ?? ""
         if c.operation == "stopped" { sessions.removeValue(forKey: key); return nil }
-        if c.operation == "started" { sessions[key] = State(); return nil }
-        var state = sessions[key] ?? State()
-        let now = Date()
+        if c.operation == "started" { sessions[key] = State(stream: stream, streamStarted: now); return nil }
+        // Only the player's own waiting state feeds the monitor: a progress
+        // report says nothing about it and would cut a stall short.
+        guard c.operation == "stall" || c.operation == "seekGrace" else { return nil }
+        var state = sessions[key] ?? State(stream: stream, streamStarted: now)
+        if state.stream != stream { state.stream = stream; state.streamStarted = now }
         if c.operation == "seekGrace" { state.monitor.restartGrace(at: now); sessions[key] = state; return nil }
         let stalled = state.monitor.update(waiting: c.waiting ?? false, at: now)
-        let startup = !(c.hasFrame ?? false) && now.timeIntervalSince(state.started) >= StreamStallMonitor.startupTimeout
+        let allowance = StreamStallMonitor.startupTimeout(transcoding: c.transcoding ?? false)
+        let startup = !(c.hasFrame ?? false) && now.timeIntervalSince(state.streamStarted) >= allowance
         if !(c.paused ?? false), now.timeIntervalSince(state.lastStep) >= StreamStallMonitor.settleTime, stalled || startup {
             state.lastStep = now
             state.monitor.noteStepped(at: now)
@@ -156,11 +238,41 @@ private actor StallDecisions {
         return nil
     }
 }
-private func execute(_ c: Command) async throws -> String {
-    if c.operation == "health" {
-        return try json(["protocolVersion": 1, "core": "Swift", "subtitleFormats": ["srt", "vtt"]])
+
+/// Letters, digits and dashes: what Jellyfin's ids, session ids and our own are made of.
+private func requireID(_ value: String?) throws -> String {
+    guard let value, !value.isEmpty, value.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else {
+        throw CoreFailure.invalidCommand
     }
-    guard c.protocolVersion == nil || c.protocolVersion == 1 else { throw CoreFailure.invalidCommand }
+    return value
+}
+
+/// This installation's Jellyfin device id: the one the authorization header
+/// signs in with, so a stream's transcode job is filed under the same device.
+func deviceID(in command: Command) -> String? {
+    if let given = command.deviceID { return try? requireID(given) }
+    guard let header = command.authorization, let start = header.range(of: "DeviceId=\"") else { return nil }
+    let value = header[start.upperBound...].prefix { $0 != "\"" }
+    return try? requireID(String(value))
+}
+
+private func pageJSON(_ page: Page, start: Int) -> [String: Any] {
+    let count = page.Items.count
+    let total = page.TotalRecordCount ?? (start + count)
+    let next: Any = count == 0 || start + count >= total ? NSNull() : start + count
+    return ["items": page.Items.map(itemJSON), "startIndex": start, "totalCount": total, "nextStartIndex": next]
+}
+
+private func pageQuery(_ c: Command) -> [URLQueryItem] {
+    [URLQueryItem(name: "StartIndex", value: String(max(0, c.startIndex ?? 0))),
+     URLQueryItem(name: "Limit", value: String(min(100, max(1, c.limit ?? 40))))]
+}
+
+func execute(_ c: Command) async throws -> [String: Any] {
+    if c.operation == "health" {
+        return ["core": "Swift", "subtitleFormats": ["srt", "vtt"]]
+    }
+    guard c.protocolVersion == nil || c.protocolVersion == questProtocolVersion else { throw CoreFailure.invalidCommand }
     if c.operation == "parseSubtitles" {
         return try subtitleJSON(c.text ?? "")
     }
@@ -168,238 +280,327 @@ private func execute(_ c: Command) async throws -> String {
         let candidates = c.segments ?? []
         guard let segment = LibrarySegmentSkipPolicy.offered(at: c.currentTime ?? 0,
                                                              controlsVisible: c.controlsVisible ?? true,
-                                                             in: candidates) else { return "{\"segment\":null}" }
-        return try json(["segment": ["kind": segment.kind.rawValue,
-                                      "title": segment.skipTitle,
-                                      "target": LibrarySegmentSkipPolicy.target(for: segment, duration: c.duration ?? 0)]])
+                                                             in: candidates) else { return ["segment": NSNull()] }
+        return ["segment": ["kind": segment.kind.rawValue,
+                            "title": segment.skipTitle,
+                            "target": LibrarySegmentSkipPolicy.target(for: segment, duration: c.duration ?? 0)] as [String: Any]]
     }
     if ["stall", "seekGrace"].contains(c.operation) {
         let next = await StallDecisions.shared.update(c)
-        return try json(["next": next?.rawValue ?? ""])
+        return ["next": next?.rawValue ?? ""]
     }
     guard let server = c.server, let url = URL(string: server),
           ["http", "https"].contains(url.scheme), url.host != nil else { throw CoreFailure.invalidCommand }
     if c.operation == "stashPictures" || c.operation == "stashAlbums" {
-        let albums = c.operation == "stashAlbums"
-        let query = albums ? StashPhotoGraphQL.galleries : StashPhotoGraphQL.images
-        let limit = min(max(c.limit ?? 40, 1), 100)
-        var variables = ["filter": StashPhotoGraphQL.pageFilter(
-            page: max(c.page ?? 1, 1), size: limit, query: c.text, albums: albums
-        )]
-        if let gallery = c.parentID, !albums {
-            variables["image_filter"] = ["galleries": StashPhotoGraphQL.galleryCriterion(ids: [gallery])]
-        }
-        var request = try StashPhotoGraphQL.request(server: url, apiKey: c.stashKey, query: query, variables: variables)
-        request.timeoutInterval = 20
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw CoreFailure.invalidCommand
-        }
-        if albums {
-            let result = try JSONDecoder().decode(StashResponse<StashPhotoGraphQL.FindGalleriesResponse>.self, from: data).data.findGalleries
-            return try json(["protocolVersion": 1, "count": result.count, "items": result.galleries.map { gallery in
-                ["id": gallery.id, "title": gallery.displayName, "thumbnail": gallery.cover?.paths?.thumbnail ?? ""]
-            }])
-        }
-        let result = try JSONDecoder().decode(StashResponse<StashPhotoGraphQL.FindImagesResponse>.self, from: data).data.findImages
-        return try json(["protocolVersion": 1, "count": result.count, "items": result.images.map { image in
-            ["id": image.id, "title": image.title ?? "", "image": image.paths.image ?? "",
-             "thumbnail": image.paths.thumbnail ?? image.paths.image ?? ""]
-        }])
+        return try await stash(c, server: url)
     }
-    let client = JellyfinHTTP(baseURL: url, authorization: c.authorization ?? "")
-    func id(_ value: String?) throws -> String {
-        guard let value, !value.isEmpty, value.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else {
-            throw CoreFailure.invalidCommand
-        }
-        return value
+    return try await jellyfin(c, client: JellyfinHTTP(baseURL: url, authorization: c.authorization ?? ""))
+}
+
+private func stash(_ c: Command, server url: URL) async throws -> [String: Any] {
+    let albums = c.operation == "stashAlbums"
+    let query = albums ? StashPhotoGraphQL.galleries : StashPhotoGraphQL.images
+    let limit = min(max(c.limit ?? 40, 1), 100)
+    var variables = ["filter": StashPhotoGraphQL.pageFilter(
+        page: max(c.page ?? 1, 1), size: limit, query: c.text, albums: albums
+    )]
+    if let gallery = c.parentID, !albums {
+        variables["image_filter"] = ["galleries": StashPhotoGraphQL.galleryCriterion(ids: [gallery])]
     }
+    var request = try StashPhotoGraphQL.request(server: url, apiKey: c.stashKey, query: query, variables: variables)
+    request.timeoutInterval = 20
+    let (data, response) = try await URLSession.shared.data(for: request)
+    let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+    guard (200..<300).contains(status) else { throw CoreFailure.stashHTTP(status) }
+    if albums {
+        let result = try JSONDecoder().decode(StashResponse<StashPhotoGraphQL.FindGalleriesResponse>.self, from: data).data.findGalleries
+        return ["count": result.count, "items": result.galleries.map { gallery in
+            ["id": gallery.id, "title": gallery.displayName, "thumbnail": gallery.cover?.paths?.thumbnail ?? ""]
+        }]
+    }
+    let result = try JSONDecoder().decode(StashResponse<StashPhotoGraphQL.FindImagesResponse>.self, from: data).data.findImages
+    return ["count": result.count, "items": result.images.map { image in
+        ["id": image.id, "title": image.title ?? "", "image": image.paths.image ?? "",
+         "thumbnail": image.paths.thumbnail ?? image.paths.image ?? ""]
+    }]
+}
+
+private func jellyfin(_ c: Command, client: JellyfinHTTP) async throws -> [String: Any] {
     switch c.operation {
     case "login":
         let body = try JSONSerialization.data(withJSONObject: ["Username": c.username ?? "", "Pw": c.password ?? ""])
-        return String(decoding: try await client.data("Users/AuthenticateByName", method: "POST", body: body), as: UTF8.self)
-    case "catalog":
-        let user = try id(c.userID)
-        let query = [URLQueryItem(name: "Recursive", value: "true"),
-                     URLQueryItem(name: "IncludeItemTypes", value: "Movie,Episode"),
-                     URLQueryItem(name: "Fields", value: "MediaSources,MediaStreams,Overview,ImageTags,DateCreated,ProductionYear,SeriesName,ParentId,ParentIndexNumber,IndexNumber,DatePlayed,CanDownload"),
-                     URLQueryItem(name: "SortBy", value: "SortName"),
-                     URLQueryItem(name: "StartIndex", value: String(max(0, c.startIndex ?? 0))),
-                     URLQueryItem(name: "Limit", value: String(min(100, max(1, c.limit ?? 40))))]
-        let page = try JSONDecoder().decode(Page.self, from: await client.data("Users/\(user)/Items", query: query))
-        let start = max(0, c.startIndex ?? 0), count = page.Items.count
-        let next: Any = count == 0 || start + count >= (page.TotalRecordCount ?? start + count) ? NSNull() : start + count
-        return try json(["items": page.Items.map(itemJSON), "startIndex": start,
-                         "totalCount": page.TotalRecordCount ?? (start + count),
-                         "nextStartIndex": next] as [String: Any])
-    case "home":
-        let user = try id(c.userID)
-        async let resumePage = client.data("Users/\(user)/Items/Resume", query: [URLQueryItem(name: "MediaTypes", value: "Video"), URLQueryItem(name: "Recursive", value: "true"), URLQueryItem(name: "Limit", value: "16")])
-        async let nextPage = client.data("Shows/NextUp", query: [URLQueryItem(name: "userId", value: user), URLQueryItem(name: "Limit", value: "20")])
-        async let watchedPage = client.data("Users/\(user)/Items", query: [URLQueryItem(name: "IncludeItemTypes", value: "Episode"), URLQueryItem(name: "Recursive", value: "true"), URLQueryItem(name: "Filters", value: "IsPlayed"), URLQueryItem(name: "SortBy", value: "DatePlayed"), URLQueryItem(name: "SortOrder", value: "Descending"), URLQueryItem(name: "Limit", value: "60")])
-        async let recentMoviesPage = client.data("Users/\(user)/Items", query: [URLQueryItem(name: "IncludeItemTypes", value: "Movie"), URLQueryItem(name: "Recursive", value: "true"), URLQueryItem(name: "SortBy", value: "DateCreated"), URLQueryItem(name: "SortOrder", value: "Descending"), URLQueryItem(name: "Limit", value: "16")])
-        async let recentShowsPage = client.data("Users/\(user)/Items", query: [URLQueryItem(name: "IncludeItemTypes", value: "Series"), URLQueryItem(name: "Recursive", value: "true"), URLQueryItem(name: "SortBy", value: "DateCreated"), URLQueryItem(name: "SortOrder", value: "Descending"), URLQueryItem(name: "Limit", value: "16")])
-        let decoder = JSONDecoder()
-        let resume = try decoder.decode(Page.self, from: await resumePage).Items
-        let next = try decoder.decode(Page.self, from: await nextPage).Items
-        let watched = (try? decoder.decode(Page.self, from: await watchedPage).Items) ?? []
-        let movies = try decoder.decode(Page.self, from: await recentMoviesPage).Items
-        let shows = try decoder.decode(Page.self, from: await recentShowsPage).Items
-        func shelf(_ id: String, _ title: String, _ items: [Item]) -> [String: Any] {
-            ["id": id, "title": title, "items": items.map(itemJSON)]
-        }
-        var shelves = [[String: Any]]()
-        if !resume.isEmpty { shelves.append(shelf("continue", "Continue Watching", resume)) }
-        let dateParser = ISO8601DateFormatter()
-        func orderingEntry(_ item: Item, resume: Bool) -> LibraryUpNextEntry {
-            LibraryUpNextEntry(id: item.Id, seriesID: item.SeriesId,
-                               lastPlayedAt: item.UserData?.LastPlayedDate.flatMap(dateParser.date(from:)),
-                               isResume: resume)
-        }
-        let orderedIDs = LibraryUpNextOrdering.orderedIDs(
-            resume: resume.map { orderingEntry($0, resume: true) },
-            nextUp: next.map { orderingEntry($0, resume: false) },
-            watchedEpisodes: watched.map { orderingEntry($0, resume: false) })
-        let nextByID = Dictionary((resume + next).map { ($0.Id, $0) }, uniquingKeysWith: { first, _ in first })
-        let orderedNext = orderedIDs.compactMap { nextByID[$0] }
-        if !orderedNext.isEmpty { shelves.append(shelf("up-next", "Up Next", orderedNext)) }
-        if !movies.isEmpty { shelves.append(shelf("recent-movies", "Recently Added Movies", movies)) }
-        if !shows.isEmpty { shelves.append(shelf("recent-shows", "Recently Added Shows", shows)) }
-        return try json(["featured": (movies + shows).filter { $0.ImageTags?["Primary"] != nil }.prefix(6).map(itemJSON), "shelves": shelves])
+        let data = try await client.data("Users/AuthenticateByName", method: "POST", body: body)
+        let result = try JSONDecoder().decode(AuthResult.self, from: data)
+        guard !result.AccessToken.isEmpty else { throw CoreFailure.invalidCommand }
+        return ["userID": try requireID(result.User.Id), "accessToken": result.AccessToken,
+                "userName": result.User.Name ?? "", "serverID": result.ServerId ?? ""]
     case "browse":
-        let user = try id(c.userID)
-        var query = [URLQueryItem(name: "Recursive", value: "true"),
-                     URLQueryItem(name: "Fields", value: "MediaSources,MediaStreams,Overview,ImageTags,DateCreated,ProductionYear,SeriesName,ParentId,ParentIndexNumber,IndexNumber,DatePlayed,CanDownload"),
-                     URLQueryItem(name: "SortBy", value: "SortName"),
-                     URLQueryItem(name: "StartIndex", value: String(max(0, c.startIndex ?? 0))),
-                     URLQueryItem(name: "Limit", value: String(min(100, max(1, c.limit ?? 40))))]
-        if let type = c.itemType, ["Movie", "Series", "Season", "Episode", "BoxSet"].contains(type) { query.append(URLQueryItem(name: "IncludeItemTypes", value: type)) }
-        if let parent = c.parentID { query.append(URLQueryItem(name: "ParentId", value: try id(parent))) }
-        if let term = c.text?.trimmingCharacters(in: .whitespacesAndNewlines), !term.isEmpty { query.append(URLQueryItem(name: "searchTerm", value: term)) }
+        let user = try requireID(c.userID)
+        let sort = c.sortBy.flatMap { sortKeys.contains($0) ? $0 : nil } ?? "SortName"
+        var query = [URLQueryItem(name: "Recursive", value: (c.recursive ?? true) ? "true" : "false"),
+                     URLQueryItem(name: "Fields", value: itemFields),
+                     URLQueryItem(name: "SortBy", value: sort)] + pageQuery(c)
+        if c.sortDescending == true { query.append(URLQueryItem(name: "SortOrder", value: "Descending")) }
+        let types = (c.itemTypes ?? c.itemType.map { [$0] } ?? []).filter { browsableTypes.contains($0) }
+        if !types.isEmpty { query.append(URLQueryItem(name: "IncludeItemTypes", value: types.joined(separator: ","))) }
+        if let parent = c.parentID { query.append(URLQueryItem(name: "ParentId", value: try requireID(parent))) }
+        if let term = c.text?.trimmingCharacters(in: .whitespacesAndNewlines), !term.isEmpty {
+            query.append(URLQueryItem(name: "searchTerm", value: term))
+        }
         let page = try JSONDecoder().decode(Page.self, from: await client.data("Users/\(user)/Items", query: query))
-        let start = max(0, c.startIndex ?? 0), count = page.Items.count
-        let next: Any = count == 0 || start + count >= (page.TotalRecordCount ?? start + count) ? NSNull() : start + count
-        return try json(["items": page.Items.map(itemJSON), "startIndex": start,
-                         "totalCount": page.TotalRecordCount ?? (start + count),
-                         "nextStartIndex": next] as [String: Any])
+        return pageJSON(page, start: max(0, c.startIndex ?? 0))
+    case "item":
+        let user = try requireID(c.userID), itemID = try requireID(c.itemID)
+        let item = try JSONDecoder().decode(Item.self, from: await client.data("Users/\(user)/Items/\(itemID)"))
+        return ["item": itemJSON(item)]
+    case "seasons":
+        let user = try requireID(c.userID), series = try requireID(c.seriesID)
+        let page = try JSONDecoder().decode(Page.self, from: await client.data("Shows/\(series)/Seasons", query: [
+            URLQueryItem(name: "userId", value: user), URLQueryItem(name: "Fields", value: "Overview,ImageTags,ChildCount"),
+        ]))
+        return ["items": page.Items.map(itemJSON)]
+    case "episodes":
+        let user = try requireID(c.userID), series = try requireID(c.seriesID)
+        var query = [URLQueryItem(name: "userId", value: user), URLQueryItem(name: "Fields", value: itemFields)] + pageQuery(c)
+        if let season = c.seasonID { query.append(URLQueryItem(name: "seasonId", value: try requireID(season))) }
+        let page = try JSONDecoder().decode(Page.self, from: await client.data("Shows/\(series)/Episodes", query: query))
+        return pageJSON(page, start: max(0, c.startIndex ?? 0))
+    case "nextUp":
+        // The episode a series continues with, if it has one.
+        let user = try requireID(c.userID), series = try requireID(c.seriesID)
+        let page = try JSONDecoder().decode(Page.self, from: await client.data("Shows/NextUp", query: [
+            URLQueryItem(name: "userId", value: user), URLQueryItem(name: "seriesId", value: series),
+            URLQueryItem(name: "Fields", value: itemFields), URLQueryItem(name: "Limit", value: "1"),
+        ]))
+        return ["items": page.Items.map(itemJSON)]
+    case "home":
+        return try await home(user: try requireID(c.userID), client: client)
     case "state":
-        let user = try id(c.userID), item = try id(c.itemID)
+        let user = try requireID(c.userID), item = try requireID(c.itemID)
         if let favorite = c.favorite {
             _ = try await client.data("Users/\(user)/FavoriteItems/\(item)", method: favorite ? "POST" : "DELETE")
         }
         if let played = c.played {
             _ = try await client.data("Users/\(user)/PlayedItems/\(item)", method: played ? "POST" : "DELETE")
         }
-        return "{\"ok\":true}"
+        return ["ok": true]
     case "offlineProgress":
-        let user = try id(c.userID), item = try id(c.itemID)
-        let seconds = c.position ?? 0
-        guard seconds.isFinite, seconds >= 0, seconds < 1e9 else { throw CoreFailure.invalidCommand }
-        let played = c.played ?? false
-        var body: [String: Any] = ["PlaybackPositionTicks": Int64(seconds * 10_000_000), "Played": played]
-        if played { body["LastPlayedDate"] = ISO8601DateFormatter().string(from: Date()) }
-        do {
-            _ = try await client.data("UserItems/\(item)/UserData", query: [URLQueryItem(name: "userId", value: user)],
-                                      method: "POST", body: JSONSerialization.data(withJSONObject: body))
-        } catch JellyfinHTTP.Failure.http(404) {
-            _ = try await client.data("Users/\(user)/Items/\(item)/UserData", query: [URLQueryItem(name: "userId", value: user)],
-                                      method: "POST", body: JSONSerialization.data(withJSONObject: body))
-        }
-        return "{\"ok\":true}"
+        return try await offlineProgress(c, client: client)
     case "download":
-        let user = try id(c.userID), itemID = try id(c.itemID)
+        let user = try requireID(c.userID), itemID = try requireID(c.itemID)
         let item = try JSONDecoder().decode(Item.self, from: await client.data("Users/\(user)/Items/\(itemID)"))
         guard item.CanDownload == true else { throw CoreFailure.downloadsForbidden }
         let container = item.MediaSources?.first?.Container?.lowercased().filter { $0.isLetter || $0.isNumber } ?? "mkv"
-        return try json(["url": client.request("Items/\(itemID)/Download").url!.absoluteString,
-                         "fileName": "\(itemID).\(container)", "itemID": itemID])
+        return ["url": client.request("Items/\(itemID)/Download").url!.absoluteString,
+                "fileName": "\(itemID).\(container)", "itemID": itemID]
     case "segments":
-        let user = try id(c.userID), itemID = try id(c.itemID)
-        let page = try? JSONDecoder().decode(SegmentPage.self, from: await client.data("MediaSegments/\(itemID)"))
-        let served = page?.Items ?? []
-        var segments = served.compactMap { segment -> LibraryMediaSegment? in
-            guard let kind = LibraryMediaSegment.Kind.serverType(segment.Type),
-                  let start = segment.StartTicks, let end = segment.EndTicks, end > start else { return nil }
-            return LibraryMediaSegment(kind: kind, startSeconds: Double(start) / 10_000_000,
-                                       endSeconds: Double(end) / 10_000_000)
-        }
-        if segments.isEmpty {
-            let item = try JSONDecoder().decode(Item.self, from: await client.data("Users/\(user)/Items/\(itemID)"))
-            segments = LibrarySegmentSkipPolicy.chapterSegments(
-                (item.Chapters ?? []).map { ($0.Name, $0.StartPositionTicks) },
-                runtimeTicks: item.RunTimeTicks
-            )
-        }
-        segments.sort { $0.startSeconds < $1.startSeconds }
-        return try json(["segments": segments.map { segment in
-            ["kind": segment.kind.rawValue, "startSeconds": segment.startSeconds,
-             "endSeconds": segment.endSeconds] as [String: Any]
-        }])
+        return try await segments(c, client: client)
     case "playback":
-        let user = try id(c.userID), itemID = try id(c.itemID)
-        let item = try JSONDecoder().decode(Item.self, from: await client.data("Users/\(user)/Items/\(itemID)"))
-        guard let source = item.MediaSources?.first else { throw CoreFailure.noSource }
-        let video = source.MediaStreams?.first { $0.Type == "Video" }
-        let quality = c.quality ?? .auto
-        let session = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        var query = [URLQueryItem(name: "MediaSourceId", value: source.Id),
-                     URLQueryItem(name: "DeviceId", value: "convolution-quest"),
-                     URLQueryItem(name: "PlaySessionId", value: session)]
-        // A spatial video (MV-HEVC, from a Vision Pro or iPhone) decodes here
-        // as its left eye only. The plugin streams it side by side instead,
-        // converting as it plays; whatever quality was asked for, that
-        // stream is the only 3D one.
-        if let spatial = await spatialStream(client, itemID: itemID, source: source, video: video) {
-            return try json(["url": client.request(spatial.playlist!).url!.absoluteString, "authorization": c.authorization ?? "",
-                             "name": item.Name ?? "Untitled", "sourceID": source.Id, "playSessionID": session,
-                             "width": spatial.width ?? 3840, "height": spatial.height ?? 1920, "codec": "hevc",
-                             "bitrate": spatial.bitsPerSecond ?? source.Bitrate ?? 0,
-                             "stereo": spatial.video3DFormat ?? "FullSideBySide", "subtitles": [[String: Any]](),
-                             "quality": quality.rawValue, "spatialVideo": true,
-                             "position": c.position ?? Double(item.UserData?.PlaybackPositionTicks ?? 0) / 10_000_000])
-        }
-        let path: String
-        if quality.caps(sourceBitrate: source.Bitrate) {
-            path = "Videos/\(itemID)/master.m3u8"
-            query += [URLQueryItem(name: "VideoCodec", value: "h264"), URLQueryItem(name: "AudioCodec", value: "aac"),
-                      URLQueryItem(name: "MaxStreamingBitrate", value: String(quality.maxBitrate!)),
-                      URLQueryItem(name: "MaxWidth", value: String(quality.maxWidth!)),
-                      URLQueryItem(name: "MaxHeight", value: String(quality.maxHeight!))]
-        } else {
-            path = "Videos/\(itemID)/stream"
-            query.append(URLQueryItem(name: "static", value: "true"))
-        }
-        let stream = client.request(path, query: query).url!
-        let subtitles = (source.MediaStreams ?? []).filter { $0.Type == "Subtitle" }.map { track -> [String: Any] in
-            let playable = ["srt", "subrip", "vtt", "webvtt", "ass", "ssa", "mov_text", "tx3g"].contains(track.Codec ?? "")
-            return ["index": track.Index ?? -1, "name": track.DisplayTitle ?? track.Language ?? "Subtitle", "playable": playable,
-                    "forced": track.IsForced ?? false, "language": track.Language ?? ""]
-        }
-        return try json(["url": stream.absoluteString, "authorization": c.authorization ?? "", "name": item.Name ?? "Untitled",
-                         "sourceID": source.Id, "playSessionID": session, "width": video?.Width ?? 1920, "height": video?.Height ?? 1080,
-                         "codec": video?.Codec ?? "unknown", "bitrate": source.Bitrate ?? 0,
-                         "stereo": item.Video3DFormat ?? "Mono", "subtitles": subtitles,
-                         "quality": quality.rawValue,
-                         "position": c.position ?? Double(item.UserData?.PlaybackPositionTicks ?? 0) / 10_000_000])
+        return try await playback(c, client: client)
+    case "stopEncoding":
+        // Ends a transcode a newer stream replaced.
+        let session = try requireID(c.playSessionID)
+        guard let device = deviceID(in: c) else { throw CoreFailure.invalidCommand }
+        _ = try await client.data("Videos/ActiveEncodings", query: [
+            URLQueryItem(name: "deviceId", value: device), URLQueryItem(name: "playSessionId", value: session),
+        ], method: "DELETE")
+        return ["ok": true]
     case "subtitles":
-        let item = try id(c.itemID), source = try id(c.sourceID)
-        guard let index = c.trackIndex, index >= 0 else { throw CoreFailure.invalidCommand }
-        let data = try await client.data("Videos/\(item)/\(source)/Subtitles/\(index)/Stream.vtt")
-        return try subtitleJSON(String(decoding: data, as: UTF8.self))
+        return try subtitleJSON(try await subtitleText(c, client: client))
+    case "subtitleFile":
+        // The track as the server converts it, to keep beside a download.
+        let text = try await subtitleText(c, client: client)
+        _ = try RAVESubtitleTrack(text: text)
+        return ["text": text]
     case "started", "progress", "stopped":
         _ = await StallDecisions.shared.update(c)
-        let item = try id(c.itemID)
+        let item = try requireID(c.itemID)
         let position = c.position ?? 0
         guard position.isFinite, position >= 0, position < 1e9 else { throw CoreFailure.invalidCommand }
+        let method = c.playMethod.flatMap { ["Transcode", "DirectStream", "DirectPlay"].contains($0) ? $0 : nil }
         let body: [String: Any] = ["ItemId": item, "MediaSourceId": c.sourceID ?? item,
-                                 "PlaySessionId": c.playSessionID ?? "", "PositionTicks": Int64(position * 10_000_000),
-                                 "IsPaused": c.paused ?? false, "CanSeek": true, "PlayMethod": "DirectStream"]
+                                   "PlaySessionId": c.playSessionID ?? "", "PositionTicks": Int64(position * 10_000_000),
+                                   "IsPaused": c.paused ?? false, "CanSeek": true, "PlayMethod": method ?? "DirectPlay"]
         let path = c.operation == "started" ? "Sessions/Playing" : c.operation == "stopped" ? "Sessions/Playing/Stopped" : "Sessions/Playing/Progress"
         _ = try await client.data(path, method: "POST", body: JSONSerialization.data(withJSONObject: body))
-        return "{\"ok\":true}"
+        return ["ok": true]
     default: throw CoreFailure.invalidCommand
     }
 }
+
+/// The Home rows. A row that fails is left out; the whole page fails only when
+/// the sign-in is refused or nothing loads.
+private func home(user: String, client: JellyfinHTTP) async throws -> [String: Any] {
+    func row(_ path: String, _ query: [URLQueryItem]) async -> Result<[Item], Error> {
+        do { return .success(try JSONDecoder().decode(Page.self, from: await client.data(path, query: query)).Items) }
+        catch { return .failure(error) }
+    }
+    func query(_ pairs: [(String, String)]) -> [URLQueryItem] { pairs.map { URLQueryItem(name: $0.0, value: $0.1) } }
+    async let resumeRow = row("Users/\(user)/Items/Resume", query([("MediaTypes", "Video"), ("Recursive", "true"), ("Limit", "16")]))
+    async let nextRow = row("Shows/NextUp", query([("userId", user), ("Limit", "20")]))
+    async let watchedRow = row("Users/\(user)/Items", query([("IncludeItemTypes", "Episode"), ("Recursive", "true"), ("Filters", "IsPlayed"), ("SortBy", "DatePlayed"), ("SortOrder", "Descending"), ("Limit", "60")]))
+    async let moviesRow = row("Users/\(user)/Items", query([("IncludeItemTypes", "Movie"), ("Recursive", "true"), ("SortBy", "DateCreated"), ("SortOrder", "Descending"), ("Limit", "16")]))
+    async let showsRow = row("Users/\(user)/Items", query([("IncludeItemTypes", "Series"), ("Recursive", "true"), ("SortBy", "DateCreated"), ("SortOrder", "Descending"), ("Limit", "16")]))
+    let results = await (resume: resumeRow, next: nextRow, watched: watchedRow, movies: moviesRow, shows: showsRow)
+    let shown = [results.resume, results.next, results.movies, results.shows]
+    let failures = shown.compactMap { result -> Error? in
+        if case .failure(let error) = result { return error }
+        return nil
+    }
+    for failure in failures {
+        if case JellyfinHTTP.Failure.http(401) = failure { throw failure }
+    }
+    if failures.count == shown.count, let first = failures.first { throw first }
+    try Task.checkCancellation()
+    let resume = (try? results.resume.get()) ?? []
+    let next = (try? results.next.get()) ?? []
+    let watched = (try? results.watched.get()) ?? []
+    let movies = (try? results.movies.get()) ?? []
+    let shows = (try? results.shows.get()) ?? []
+    func shelf(_ id: String, _ title: String, _ items: [Item]) -> [String: Any] {
+        ["id": id, "title": title, "items": items.map(itemJSON)]
+    }
+    var shelves = [[String: Any]]()
+    if !resume.isEmpty { shelves.append(shelf("continue", "Continue Watching", resume)) }
+    func orderingEntry(_ item: Item, resume: Bool) -> LibraryUpNextEntry {
+        LibraryUpNextEntry(id: item.Id, seriesID: item.SeriesId,
+                           lastPlayedAt: jellyfinDate(item.UserData?.LastPlayedDate), isResume: resume)
+    }
+    let orderedIDs = LibraryUpNextOrdering.orderedIDs(
+        resume: resume.map { orderingEntry($0, resume: true) },
+        nextUp: next.map { orderingEntry($0, resume: false) },
+        watchedEpisodes: watched.map { orderingEntry($0, resume: false) })
+    let nextByID = Dictionary((resume + next).map { ($0.Id, $0) }, uniquingKeysWith: { first, _ in first })
+    let orderedNext = orderedIDs.compactMap { nextByID[$0] }
+    if !orderedNext.isEmpty { shelves.append(shelf("up-next", "Up Next", orderedNext)) }
+    if !movies.isEmpty { shelves.append(shelf("recent-movies", "Recently Added Movies", movies)) }
+    if !shows.isEmpty { shelves.append(shelf("recent-shows", "Recently Added Shows", shows)) }
+    return ["featured": (movies + shows).filter { $0.ImageTags?["Primary"] != nil }.prefix(6).map(itemJSON),
+            "shelves": shelves, "incomplete": !failures.isEmpty]
+}
+
+/// Sends a position recorded while offline. A title watched on another device
+/// since then keeps the newer position; finishing it here still counts.
+private func offlineProgress(_ c: Command, client: JellyfinHTTP) async throws -> [String: Any] {
+    let user = try requireID(c.userID), item = try requireID(c.itemID)
+    let position = c.position ?? 0
+    guard position.isFinite, position >= 0, position < 1e9 else { throw CoreFailure.invalidCommand }
+    let played = c.played ?? false
+    let watchedAt = c.watchedAt.map(Date.init(timeIntervalSince1970:))
+    if let watchedAt {
+        let current = try JSONDecoder().decode(Item.self, from: await client.data("Users/\(user)/Items/\(item)"))
+        if let latest = jellyfinDate(current.UserData?.LastPlayedDate), latest.timeIntervalSince(watchedAt) > 60 {
+            if played, current.UserData?.Played != true {
+                _ = try await client.data("Users/\(user)/PlayedItems/\(item)", method: "POST")
+            }
+            return ["ok": true, "applied": false]
+        }
+    }
+    // `Played` is only ever set, never cleared: watching part of a title again
+    // does not make it unwatched.
+    var body: [String: Any] = ["PlaybackPositionTicks": Int64(position * 10_000_000),
+                               "LastPlayedDate": ISO8601DateFormatter().string(from: watchedAt ?? Date())]
+    if played { body["Played"] = true }
+    let data = try JSONSerialization.data(withJSONObject: body)
+    do {
+        _ = try await client.data("UserItems/\(item)/UserData", query: [URLQueryItem(name: "userId", value: user)],
+                                  method: "POST", body: data)
+    } catch JellyfinHTTP.Failure.http(404) {
+        _ = try await client.data("Users/\(user)/Items/\(item)/UserData", query: [URLQueryItem(name: "userId", value: user)],
+                                  method: "POST", body: data)
+    }
+    return ["ok": true, "applied": true]
+}
+
+private func segments(_ c: Command, client: JellyfinHTTP) async throws -> [String: Any] {
+    let user = try requireID(c.userID), itemID = try requireID(c.itemID)
+    let page = try? JSONDecoder().decode(SegmentPage.self, from: await client.data("MediaSegments/\(itemID)"))
+    let served = page?.Items ?? []
+    var segments = served.compactMap { segment -> LibraryMediaSegment? in
+        guard let kind = LibraryMediaSegment.Kind.serverType(segment.Type),
+              let start = segment.StartTicks, let end = segment.EndTicks, end > start else { return nil }
+        return LibraryMediaSegment(kind: kind, startSeconds: Double(start) / 10_000_000,
+                                   endSeconds: Double(end) / 10_000_000)
+    }
+    if segments.isEmpty {
+        let item = try JSONDecoder().decode(Item.self, from: await client.data("Users/\(user)/Items/\(itemID)"))
+        segments = LibrarySegmentSkipPolicy.chapterSegments(
+            (item.Chapters ?? []).map { ($0.Name, $0.StartPositionTicks) },
+            runtimeTicks: item.RunTimeTicks
+        )
+    }
+    segments.sort { $0.startSeconds < $1.startSeconds }
+    return ["segments": segments.map { segment in
+        ["kind": segment.kind.rawValue, "startSeconds": segment.startSeconds,
+         "endSeconds": segment.endSeconds] as [String: Any]
+    }]
+}
+
+/// A plan for one server stream: its URL, its own play session id, and what the
+/// player needs to know about it.
+private func playback(_ c: Command, client: JellyfinHTTP) async throws -> [String: Any] {
+    let user = try requireID(c.userID), itemID = try requireID(c.itemID)
+    let item = try JSONDecoder().decode(Item.self, from: await client.data("Users/\(user)/Items/\(itemID)"))
+    guard let source = item.MediaSources?.first else { throw CoreFailure.noSource }
+    let video = source.MediaStreams?.first { $0.Type == "Video" }
+    let quality = c.quality ?? .auto
+    let session = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    var query = [URLQueryItem(name: "MediaSourceId", value: source.Id),
+                 URLQueryItem(name: "PlaySessionId", value: session)]
+    if let device = deviceID(in: c) { query.append(URLQueryItem(name: "DeviceId", value: device)) }
+    // A watched title starts over: Jellyfin keeps the last position on one it has marked played.
+    let resume = item.UserData?.Played == true ? 0 : seconds(item.UserData?.PlaybackPositionTicks)
+    var plan: [String: Any] = [
+        "authorization": c.authorization ?? "", "name": item.Name ?? "Untitled", "sourceID": source.Id,
+        "playSessionID": session, "quality": quality.rawValue, "position": c.position ?? resume,
+        "runtimeSeconds": seconds(item.RunTimeTicks),
+    ]
+    // A spatial video (MV-HEVC, from a Vision Pro or iPhone) decodes here
+    // as its left eye only. The plugin streams it side by side instead,
+    // converting as it plays; whatever quality was asked for, that
+    // stream is the only 3D one.
+    if let spatial = await spatialStream(client, itemID: itemID, source: source, video: video) {
+        plan["url"] = client.request(spatial.playlist!).url!.absoluteString
+        plan["width"] = spatial.width ?? 3840
+        plan["height"] = spatial.height ?? 1920
+        plan["codec"] = "hevc"
+        plan["bitrate"] = spatial.bitsPerSecond ?? source.Bitrate ?? 0
+        plan["stereo"] = spatial.video3DFormat ?? "FullSideBySide"
+        plan["subtitles"] = [[String: Any]]()
+        plan["spatialVideo"] = true
+        plan["playMethod"] = "Transcode"
+        plan["transcoding"] = true
+        return plan
+    }
+    let capped = quality.caps(sourceBitrate: source.Bitrate)
+    let path: String
+    if capped {
+        path = "Videos/\(itemID)/master.m3u8"
+        query += [URLQueryItem(name: "VideoCodec", value: "h264"), URLQueryItem(name: "AudioCodec", value: "aac"),
+                  URLQueryItem(name: "MaxStreamingBitrate", value: String(quality.maxBitrate!)),
+                  URLQueryItem(name: "MaxWidth", value: String(quality.maxWidth!)),
+                  URLQueryItem(name: "MaxHeight", value: String(quality.maxHeight!))]
+    } else {
+        path = "Videos/\(itemID)/stream"
+        query.append(URLQueryItem(name: "static", value: "true"))
+    }
+    let subtitles = (source.MediaStreams ?? []).filter { $0.Type == "Subtitle" }.map { track -> [String: Any] in
+        let playable = ["srt", "subrip", "vtt", "webvtt", "ass", "ssa", "mov_text", "tx3g"].contains(track.Codec ?? "")
+        return ["index": track.Index ?? -1, "name": track.DisplayTitle ?? track.Language ?? "Subtitle", "playable": playable,
+                "forced": track.IsForced ?? false, "language": track.Language ?? ""]
+    }
+    plan["url"] = client.request(path, query: query).url!.absoluteString
+    plan["width"] = video?.Width ?? 1920
+    plan["height"] = video?.Height ?? 1080
+    plan["codec"] = video?.Codec ?? "unknown"
+    plan["bitrate"] = source.Bitrate ?? 0
+    plan["stereo"] = item.Video3DFormat ?? "Mono"
+    plan["subtitles"] = subtitles
+    plan["playMethod"] = capped ? "Transcode" : "DirectPlay"
+    plan["transcoding"] = capped
+    return plan
+}
+
 /// The plugin's side-by-side stream of a spatial video, when this is one and
 /// the server has the plugin. Only HEVC in MOV/MP4 is asked about, and any
 /// failure (no plugin, not spatial, a server that can't decode MV-HEVC) means
@@ -413,40 +614,17 @@ private func spatialStream(_ client: JellyfinHTTP, itemID: String, source: Sourc
     return spatial
 }
 
-private func subtitleJSON(_ text: String) throws -> String {
+/// Extracting a track can take the server a while on a long file.
+private func subtitleText(_ c: Command, client: JellyfinHTTP) async throws -> String {
+    let item = try requireID(c.itemID), source = try requireID(c.sourceID)
+    guard let index = c.trackIndex, index >= 0 else { throw CoreFailure.invalidCommand }
+    let data = try await client.data("Videos/\(item)/\(source)/Subtitles/\(index)/Stream.vtt", timeout: 100)
+    return String(decoding: data, as: UTF8.self)
+}
+
+private func subtitleJSON(_ text: String) throws -> [String: Any] {
     let track = try RAVESubtitleTrack(text: text)
-    return try json(["cues": track.cues.map { cue in
+    return ["cues": track.cues.map { cue in
         ["start": cue.start, "end": cue.end, "text": cue.plainText, "top": cue.placement == .top] as [String: Any]
-    }])
+    }]
 }
-
-private final class Reply: @unchecked Sendable {
-    let ready = DispatchSemaphore(value: 0)
-    // Written once before signal, read once after wait; the semaphore publishes it.
-    var text = "{\"error\":\"Core request failed.\"}"
-}
-
-/// Caller owns the returned buffer and releases it with rave_quest_free.
-@_cdecl("rave_quest_call")
-public func questCall(_ input: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
-    guard let input else { return nil }
-    let reply = Reply()
-    do {
-        let command = try JSONDecoder().decode(Command.self, from: Data(String(cString: input).utf8))
-        Task.detached {
-            do { reply.text = try await execute(command) }
-            catch JellyfinHTTP.Failure.http(let status) {
-                reply.text = (try? json(["protocolVersion": 1, "errorCode": "http_\(status)", "error": "Jellyfin HTTP \(status). Check the server or account permissions."])) ?? "{\"error\":\"Jellyfin request failed.\"}"
-            }
-            catch CoreFailure.invalidCommand { reply.text = "{\"protocolVersion\":1,\"errorCode\":\"invalid_command\",\"error\":\"The request is invalid.\"}" }
-            catch CoreFailure.noSource { reply.text = "{\"protocolVersion\":1,\"errorCode\":\"no_media_source\",\"error\":\"Jellyfin did not provide a playable media source.\"}" }
-            catch CoreFailure.downloadsForbidden { reply.text = "{\"protocolVersion\":1,\"errorCode\":\"download_not_allowed\",\"error\":\"This Jellyfin account or item does not allow downloading.\"}" }
-            catch { reply.text = "{\"protocolVersion\":1,\"errorCode\":\"request_failed\",\"error\":\"Request failed. Check the server, sign-in and media format.\"}" }
-            reply.ready.signal()
-        }
-        reply.ready.wait()
-    } catch { reply.text = "{\"error\":\"Invalid core command.\"}" }
-    return strdup(reply.text)
-}
-@_cdecl("rave_quest_free")
-public func questFree(_ pointer: UnsafeMutablePointer<CChar>?) { free(pointer) }

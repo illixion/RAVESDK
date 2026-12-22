@@ -217,7 +217,7 @@ struct QuestPlaybackTests {
 
     @Test func malformedCommandIsRejected() async throws {
         let text = await Self.rawCall("{not json")
-        #expect(text == #"{"error":"Invalid core command."}"#)
+        #expect(text == #"{"error":"Invalid core command.","errorCode":"invalid_command","protocolVersion":1}"#)
     }
 
     @Test func healthNeedsNoServer() async throws {
@@ -290,21 +290,33 @@ struct QuestPlaybackTests {
 }
 
 /// A Jellyfin server in a URLProtocol: answers `Users/{u}/Items/{id}` with the
-/// configured item and `Spatial/{id}` with the configured plugin reply, 404s
-/// everything else, and records every path it is asked for.
+/// configured item and `Spatial/{id}` with the configured plugin reply, any
+/// request named in `routes` ("METHOD /path") with that reply, 404s
+/// everything else, and records what it is asked for.
 final class StubJellyfin: URLProtocol, @unchecked Sendable {
     static let host = "jellyfin.quest-tests.invalid"
 
     enum Reply: Sendable {
         case json(String)
         case status(Int)
+        /// Never answers, as a server that has stopped does.
+        case hang
+    }
+
+    struct Recorded: Sendable {
+        var method: String
+        var path: String
+        var query: [String: String]
+        var body: String
     }
 
     private struct State {
         var item: String?
         var spatial: Reply = .status(404)
         var graphql: Reply = .status(404)
+        var routes: [String: Reply] = [:]
         var paths: [String] = []
+        var requests: [Recorded] = []
     }
     private static let lock = NSLock()
     nonisolated(unsafe) private static var state = State()
@@ -318,11 +330,12 @@ final class StubJellyfin: URLProtocol, @unchecked Sendable {
         }
     }
 
-    static func reset(item: String?, spatial: Reply, graphql: Reply = .status(404)) {
-        lock.withLock { state = State(item: item, spatial: spatial, graphql: graphql) }
+    static func reset(item: String?, spatial: Reply, graphql: Reply = .status(404), routes: [String: Reply] = [:]) {
+        lock.withLock { state = State(item: item, spatial: spatial, graphql: graphql, routes: routes) }
     }
 
     static var requestedPaths: [String] { lock.withLock { state.paths } }
+    static var requests: [Recorded] { lock.withLock { state.requests } }
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == host }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -330,8 +343,14 @@ final class StubJellyfin: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let url = request.url!
         let path = url.path
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let recorded = Recorded(method: request.httpMethod ?? "GET", path: path,
+                                query: Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first }),
+                                body: Self.body(of: request))
         let reply: Reply = Self.lock.withLock {
             Self.state.paths.append(path)
+            Self.state.requests.append(recorded)
+            if let routed = Self.state.routes["\(recorded.method) \(path)"] { return routed }
             if path == "/graphql", request.httpMethod == "POST" { return Self.state.graphql }
             let parts = path.split(separator: "/").map(String.init)
             if parts.count == 4, parts[0] == "Users", parts[2] == "Items" {
@@ -344,6 +363,7 @@ final class StubJellyfin: URLProtocol, @unchecked Sendable {
         switch reply {
         case .json(let text): status = 200; body = Data(text.utf8)
         case .status(let code): status = code; body = Data()
+        case .hang: return
         }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
                                        headerFields: ["Content-Type": "application/json"])!
@@ -353,4 +373,20 @@ final class StubJellyfin: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() {}
+
+    /// A protocol sees a request's body as a stream, not as `httpBody`.
+    private static func body(of request: URLRequest) -> String {
+        if let data = request.httpBody { return String(decoding: data, as: UTF8.self) }
+        guard let stream = request.httpBodyStream else { return "" }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { break }
+            data.append(buffer, count: count)
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
 }
