@@ -130,7 +130,7 @@ public enum DepthPlateBuilder {
         let w = depth.width, h = depth.height, n = w * h
         let z = depth.values
         let maxPeels = max(0, options.maxLayers - 1)
-        let reachPx = max(1, Int(ceil(options.reach)))
+        let reachPx = max(1, Int(options.reach.rounded(.up)))
         let overlapPx = max(12, min(32, reachPx / 3))
         let inwardLimit = reachPx + overlapPx
         let minArea = max(16, Int((Float(n) * options.minComponentFraction).rounded()))
@@ -810,8 +810,8 @@ public struct PushPullFiller: PlateFiller {
                     if let p = parent {
                         let fx = (Float(x) + 0.5) * 0.5 - 0.5
                         let fy = (Float(y) + 0.5) * 0.5 - 0.5
-                        let x0 = max(0, min(Int(floor(fx)), p.w - 1))
-                        let y0 = max(0, min(Int(floor(fy)), p.h - 1))
+                        let x0 = max(0, min(Int(fx.rounded(.down)), p.w - 1))
+                        let y0 = max(0, min(Int(fy.rounded(.down)), p.h - 1))
                         let x1 = min(x0 + 1, p.w - 1)
                         let y1 = min(y0 + 1, p.h - 1)
                         let tx = max(0, min(fx - Float(x0), 1))
