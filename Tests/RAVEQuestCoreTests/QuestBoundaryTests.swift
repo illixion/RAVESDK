@@ -250,6 +250,43 @@ extension QuestPlaybackTests {
         #expect(broken["errorCode"] != nil)
     }
 
+    @Test func upNextDoesNotRepeatContinueWatching() async throws {
+        func episode(_ id: String, _ series: String, _ played: String) -> String {
+            #"{"Id":"\#(id)","Name":"\#(id)","Type":"Episode","SeriesId":"\#(series)","UserData":{"LastPlayedDate":"\#(played)"}}"#
+        }
+        StubJellyfin.reset(item: nil, spatial: .status(404), routes: [
+            // A partly watched episode, which NextUp also returns, and one
+            // left behind in a show that has since moved on.
+            "GET /Users/\(Self.user)/Items/Resume": .json(Self.list([
+                episode("a2", "a", "2026-12-20T00:00:00Z"), episode("b1", "b", "2026-01-01T00:00:00Z")])),
+            "GET /Shows/NextUp": .json(Self.list([
+                episode("a2", "a", "2026-12-20T00:00:00Z"), episode("b4", "b", "2026-12-21T00:00:00Z"),
+                episode("c1", "c", "2026-12-01T00:00:00Z")])),
+            // Show b was watched further after its resume point.
+            "GET /Users/\(Self.user)/Items": .json(Self.list([episode("b3", "b", "2026-12-21T00:00:00Z")])),
+        ])
+        let home = try await Self.run("home")
+        let shelves = try #require(home["shelves"] as? [[String: Any]])
+        func ids(_ name: String) -> [String] {
+            let shelf = shelves.first { $0["id"] as? String == name }
+            return (shelf?["items"] as? [[String: Any]])?.compactMap { $0["id"] as? String } ?? []
+        }
+        #expect(ids("continue") == ["a2", "b1"])
+        #expect(ids("up-next") == ["b4", "c1"])
+    }
+
+    @Test func thePlanSaysWhatEveryLevelWouldDo() async throws {
+        StubJellyfin.reset(item: Self.filmItem, spatial: .status(404))
+        let capabilities = try JSONSerialization.jsonObject(with: JSONEncoder().encode(PlaybackPlannerTests.quest3))
+        let plan = try await Self.playback(extra: ["capabilities": capabilities])
+        let levels = try #require(plan["levels"] as? [[String: Any]])
+        #expect(levels.compactMap { $0["quality"] as? String } == LibraryStreamQuality.allCases.map(\.rawValue))
+        let low = try #require(levels.first { $0["quality"] as? String == "mbps4" })
+        #expect((low["notes"] as? [String])?.contains("audio_lossy") == true)
+        let high = try #require(levels.first { $0["quality"] as? String == "mbps20" })
+        #expect((high["audio"] as? [String: Any])?["targetCodec"] as? String == "flac")
+    }
+
     // MARK: - Stall rules across a quality step
 
     static func stallCommand(_ operation: String, _ extra: [String: Any]) throws -> Command {
@@ -276,6 +313,56 @@ extension QuestPlaybackTests {
         #expect(try await step(14, "stall", "b", ["waiting": true]) == nil)
         #expect(try await step(22, "stall", "b", ["waiting": true]) == nil)
         #expect(try await step(24, "stall", "b", ["waiting": true]) != nil)
+    }
+
+    @Test func theFirstBufferIsNotAStall() async throws {
+        let decisions = StallDecisions()
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        func step(_ second: Double, _ operation: String, started: Bool = false,
+                  waiting: Bool = true) async throws -> LibraryStreamQuality? {
+            var value: [String: Any] = ["sessionKey": "player", "playSessionID": "a", "transcoding": true]
+            if operation == "stall" { value.merge(["started": started, "waiting": waiting, "hasFrame": true]) { _, new in new } }
+            return await decisions.update(try Self.stallCommand(operation, value), now: start.addingTimeInterval(second))
+        }
+        _ = try await step(0, "started")
+        // A frame may show while the buffer still fills: a server's encoder
+        // starting up is far longer than a rebuffer.
+        for second in stride(from: 1.0, to: 80, by: 1) { #expect(try await step(second, "stall") == nil) }
+        // Once it has played, a long wait counts again, from there on.
+        #expect(try await step(80, "stall", started: true, waiting: false) == nil)
+        #expect(try await step(90, "stall", started: true) == nil)
+        #expect(try await step(95, "stall", started: true) == nil)
+        #expect(try await step(97, "stall", started: true) != nil)
+    }
+
+    @Test func loadingAgainGetsItsOwnAllowance() async throws {
+        let decisions = StallDecisions()
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        func step(_ second: Double, started: Bool) async throws -> LibraryStreamQuality? {
+            await decisions.update(try Self.stallCommand("stall", ["sessionKey": "player", "playSessionID": "a",
+                                                                   "started": started, "waiting": !started]),
+                                   now: start.addingTimeInterval(second))
+        }
+        #expect(try await step(0, started: true) == nil)
+        // A retry long afterwards is not already overdue.
+        #expect(try await step(300, started: false) == nil)
+        #expect(try await step(311, started: false) == nil)
+        #expect(try await step(313, started: false) != nil)
+    }
+
+    @Test func leavingAndComingBackBeforeItStartsRestartsTheWait() async throws {
+        let decisions = StallDecisions()
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        func step(_ second: Double, _ operation: String) async throws -> LibraryStreamQuality? {
+            var value: [String: Any] = ["sessionKey": "player", "playSessionID": "a"]
+            if operation == "stall" { value.merge(["started": false, "waiting": true, "hasFrame": false]) { _, new in new } }
+            return await decisions.update(try Self.stallCommand(operation, value), now: start.addingTimeInterval(second))
+        }
+        _ = try await step(0, "started")
+        #expect(try await step(5, "stall") == nil)
+        _ = try await step(60, "seekGrace")
+        #expect(try await step(61, "stall") == nil)
+        #expect(try await step(73, "stall") != nil)
     }
 
     @Test(arguments: [(false, 25.0), (true, 101.0)])

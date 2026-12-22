@@ -52,6 +52,10 @@ struct MediaDescription: Sendable, Equatable {
         var isExternal = false
         /// "DolbyAtmos" or "DTSX" when the track carries objects.
         var spatialFormat: String?
+        /// Bits a second, sample rate and bits a sample, where the server says.
+        var bitrate: Int?
+        var sampleRate: Int?
+        var bitDepth: Int?
     }
     struct Subtitle: Sendable, Equatable {
         var index: Int
@@ -117,6 +121,9 @@ struct PlaybackDecision: Sendable {
     var audioTarget: AudioTarget?
     var segmentContainer = "mp4"
     var burnSubtitleIndex: Int?
+    /// The track that would have played had converting it not cost quality:
+    /// an object-audio E-AC-3 track the headset decodes itself plays instead.
+    var substitutedAudio: Int?
     var reasons: [ConversionReason] = []
     var notes: [PlaybackNote] = []
 }
@@ -153,13 +160,35 @@ enum PlaybackPlanner {
         return codec
     }
 
+    /// Whether the track carries audio objects (Atmos, DTS:X).
+    static func carriesObjects(_ track: MediaDescription.Audio) -> Bool {
+        track.spatialFormat.map { !$0.isEmpty && $0 != "None" } == true
+            || track.profile?.contains("Atmos") == true || track.profile?.contains("DTS:X") == true
+    }
+
+    /// An E-AC-3 track with objects (JOC). The headset's own decoder renders it
+    /// to a 12-channel (7.1.4) bed from its 5.1 core: measured on Quest 3.
+    static func isJOC(_ track: MediaDescription.Audio) -> Bool {
+        track.codec.lowercased() == "eac3" && carriesObjects(track)
+    }
+
+    /// Codecs that keep every sample, so encoding them lossy costs something.
+    static func isLossless(_ track: MediaDescription.Audio) -> Bool {
+        let codec = track.codec.lowercased()
+        if ["flac", "alac", "truehd", "mlp"].contains(codec) || codec.hasPrefix("pcm") { return true }
+        // DTS-HD Master Audio; the core and High Resolution are lossy.
+        return codec == "dts" && track.profile?.uppercased().contains("MA") == true
+    }
+
     /// Why this device can't decode a track as it is; nil when it can.
     static func audioProblem(_ track: MediaDescription.Audio, _ capabilities: DeviceCapabilities?) -> ConversionReason? {
         guard let capabilities else { return nil }
         let name = audioDecoderName(track)
         let decoders = capabilities.audio.filter { $0.codec == name }
         if decoders.isEmpty { return .audioCodec }
-        return decoders.contains { $0.maxChannels >= track.channels } ? nil : .audioChannels
+        // A JOC track's objects need only its 5.1 core decoded as input.
+        let channels = isJOC(track) ? min(track.channels, 6) : track.channels
+        return decoders.contains { $0.maxChannels >= channels } ? nil : .audioChannels
     }
 
     private static func videoProblems(_ video: MediaDescription.Video, _ capabilities: DeviceCapabilities?) -> [ConversionReason] {
@@ -193,8 +222,32 @@ enum PlaybackPlanner {
 
     static func decide(_ media: MediaDescription, capabilities: DeviceCapabilities?,
                        choice: PlaybackChoice) -> PlaybackDecision {
-        let video = media.video
         let audio = selectAudio(media.audio, index: choice.audioIndex, language: choice.audioLanguage)
+        let decision = decide(media, audio: audio, capabilities: capabilities, choice: choice)
+        // Rather than encode the chosen track lossy, play an object track the
+        // headset decodes as it is. A track the person picked is never swapped.
+        guard let audio, audio.index != choice.audioIndex, !choice.forceAudioConversion, !isJOC(audio),
+              decision.audioTarget?.codec == "aac",
+              let objects = objectTrack(in: media.audio, instead: audio, capabilities: capabilities) else { return decision }
+        var other = decide(media, audio: objects, capabilities: capabilities, choice: choice)
+        guard other.audioTarget?.codec != "aac" else { return decision }
+        other.substitutedAudio = audio.index
+        return other
+    }
+
+    /// An E-AC-3 object track in the same language that needs no conversion.
+    private static func objectTrack(in tracks: [MediaDescription.Audio], instead chosen: MediaDescription.Audio,
+                                    capabilities: DeviceCapabilities?) -> MediaDescription.Audio? {
+        let fitting = tracks.filter {
+            isJOC($0) && !$0.isExternal && $0.language.caseInsensitiveCompare(chosen.language) == .orderedSame
+                && audioProblem($0, capabilities) == nil
+        }
+        return fitting.first(where: \.isDefault) ?? fitting.first
+    }
+
+    private static func decide(_ media: MediaDescription, audio: MediaDescription.Audio?,
+                               capabilities: DeviceCapabilities?, choice: PlaybackChoice) -> PlaybackDecision {
+        let video = media.video
         let burn = choice.subtitleIndex.flatMap { index in
             media.subtitles.first { $0.index == index && $0.isImage }?.index
         }
@@ -234,21 +287,29 @@ enum PlaybackPlanner {
         decision.segmentContainer = segments
         decision.burnSubtitleIndex = burn
 
+        // What a cap leaves for the sound once the picture has what it needs.
+        let allowance = capped ? choice.quality.maxBitrate.map { $0 - minimumVideoBitrate(choice.quality) } : nil
+        var soundBitrate = 0
         if converting, let audio {
             let carried = segments == "ts" ? transportAudio : remuxableAudio
             let codec = audio.codec.lowercased()
             let copyable = carried.contains(codec)
             // A lossy track goes under a cap as it is: encoding it again only loses
-            // more. A lossless one would not fit.
-            let tooBig = capped && !["aac", "ac3", "eac3", "mp3", "opus"].contains(codec)
+            // more. A lossless one stays unless the cap has no room for it.
+            let lossy = ["aac", "ac3", "eac3", "mp3", "opus"].contains(codec)
+            let tooBig = !lossy && allowance.map { losslessBitrate(audio, channels: audio.channels) > $0 } == true
             if !sound.isEmpty || !copyable || tooBig {
-                decision.audioTarget = audioTarget(audio, capabilities: capabilities, capped: capped, segments: segments)
+                let target = audioTarget(audio, capabilities: capabilities, allowance: allowance, segments: segments)
+                decision.audioTarget = target
+                if target.codec == "flac" { soundBitrate = losslessBitrate(audio, channels: target.channels) }
                 if sound.isEmpty, !capped { sound.append(.audioNotRemuxable) }
+            } else if !lossy {
+                soundBitrate = losslessBitrate(audio, channels: audio.channels)
             }
         }
         if !picture.isEmpty, let video {
             decision.videoTarget = videoTarget(video, media: media, capabilities: capabilities,
-                                               quality: capped ? choice.quality : nil)
+                                               quality: capped ? choice.quality : nil, soundBitrate: soundBitrate)
         }
 
         decision.method = !picture.isEmpty ? .videoTranscode : !sound.isEmpty ? .audioTranscode
@@ -258,26 +319,54 @@ enum PlaybackPlanner {
         return decision
     }
 
-    /// Lossless where the device can decode it, so nothing is lost a second
-    /// time; AAC when the person chose a bandwidth cap.
+    /// The picture a capped level must still carry for lossless sound to be
+    /// worth its bits.
+    static func minimumVideoBitrate(_ quality: LibraryStreamQuality) -> Int {
+        switch quality {
+        case .auto, .original: 0
+        case .mbps40: 15_000_000
+        case .mbps30: 10_000_000
+        case .mbps20: 6_000_000
+        case .mbps10: 4_000_000
+        case .mbps4: 2_000_000
+        case .mbps1_5: 800_000
+        }
+    }
+
+    /// Bits a second a track takes sent without a lossy encoder, as it is or as FLAC.
+    static func losslessBitrate(_ track: MediaDescription.Audio, channels: Int) -> Int {
+        // A lossless source says what it takes itself; TrueHD and FLAC pack alike.
+        if isLossless(track), !track.codec.lowercased().hasPrefix("pcm"), let own = track.bitrate, own > 0 {
+            return own * channels / max(1, track.channels)
+        }
+        // FLAC of film sound is a little over half of plain PCM. A decoded
+        // lossy track comes out as 24 bits too.
+        return channels * (track.sampleRate ?? 48_000) * (track.bitDepth ?? 24) * 3 / 5
+    }
+
+    /// Lossless where the device can decode it and the link can carry it, so
+    /// nothing is lost a second time; else AAC, which the notes own up to.
     private static func audioTarget(_ track: MediaDescription.Audio, capabilities: DeviceCapabilities?,
-                                    capped: Bool, segments: String) -> PlaybackDecision.AudioTarget {
+                                    allowance: Int?, segments: String) -> PlaybackDecision.AudioTarget {
         func channels(_ codec: String, default fallback: Int) -> Int {
             let decoder = capabilities?.audio.filter { $0.codec == codec }.map(\.maxChannels).max()
             return min(max(1, track.channels), decoder ?? fallback)
         }
         let lossless = capabilities == nil || capabilities?.audio.contains { $0.codec == "flac" } == true
         let count = channels("aac", default: 6)
-        // Lossless unless that would mean losing channels AAC can keep.
-        if !capped, lossless, segments == "mp4", channels("flac", default: 8) >= count {
-            return .init(codec: "flac", channels: channels("flac", default: 8), bitrate: nil)
+        // Lossless unless that would mean losing channels AAC can keep, or
+        // more bits than a cap has left.
+        let flac = channels("flac", default: 8)
+        if lossless, segments == "mp4", flac >= count,
+           allowance.map({ losslessBitrate(track, channels: flac) <= $0 }) ?? true {
+            return .init(codec: "flac", channels: flac, bitrate: nil)
         }
         return .init(codec: "aac", channels: count, bitrate: count > 6 ? 512_000 : count > 2 ? 384_000 : 256_000)
     }
 
     private static func videoTarget(_ video: MediaDescription.Video, media: MediaDescription,
-                                    capabilities: DeviceCapabilities?,
-                                    quality: LibraryStreamQuality?) -> PlaybackDecision.VideoTarget {
+                                    capabilities: DeviceCapabilities?, quality: LibraryStreamQuality?,
+                                    soundBitrate: Int) -> PlaybackDecision.VideoTarget {
         // An HDR picture is asked for as HEVC, which can carry ten bits.
         let keepsDepth = isHDR(video.rangeType)
             && capabilities?.video.contains { $0.codec == "hevc" && $0.maxBitDepth >= 10 } != false
@@ -287,9 +376,17 @@ enum PlaybackPlanner {
         var height = video.height > 0 ? video.height : 2160
         width = min(width, decoder?.map(\.maxWidth).max() ?? width)
         height = min(height, decoder?.map(\.maxHeight).max() ?? height)
-        if let quality, let maxWidth = quality.maxWidth, let maxHeight = quality.maxHeight, let cap = quality.maxBitrate {
+        if let quality, var maxWidth = quality.maxWidth, var maxHeight = quality.maxHeight, let cap = quality.maxBitrate {
+            let bitrate = max(500_000, cap - max(640_000, soundBitrate))
+            // With lossless sound beside it the picture can be left under about
+            // 7 Mbps, where Jellyfin sends H.264 at 720p whatever is asked. Ask
+            // for that, so the plan says what will arrive.
+            if codec == "h264", bitrate < 7_000_000 {
+                maxWidth = min(maxWidth, 1280)
+                maxHeight = min(maxHeight, 720)
+            }
             return .init(codec: codec, maxWidth: min(width, maxWidth), maxHeight: min(height, maxHeight),
-                         bitrate: max(500_000, cap - 640_000))
+                         bitrate: bitrate)
         }
         // No cap was asked for: enough bits to stand in for the source.
         let source = video.bitrate ?? media.bitrate ?? 0
@@ -309,13 +406,12 @@ enum PlaybackPlanner {
                               capabilities: DeviceCapabilities?) -> [PlaybackNote] {
         var notes: [PlaybackNote] = []
         if let audio = decision.audio {
-            let objects = audio.spatialFormat.map { !$0.isEmpty && $0 != "None" } ?? false
-            if objects || audio.profile?.contains("Atmos") == true || audio.profile?.contains("DTS:X") == true {
-                notes.append(.objectAudioNotRendered)
-            }
+            if carriesObjects(audio) { notes.append(.objectAudioNotRendered) }
             if let target = decision.audioTarget {
                 if target.codec == "aac" { notes.append(.audioLossy) }
-                if target.channels < audio.channels { notes.append(.audioDownmixed) }
+                // The server converts a JOC track's 5.1 core alone, so the
+                // headset's 12-channel rendering of it is lost.
+                if target.channels < (isJOC(audio) ? 12 : audio.channels) { notes.append(.audioDownmixed) }
             }
         }
         if let video = media.video {

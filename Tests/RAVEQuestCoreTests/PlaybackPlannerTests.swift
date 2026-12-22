@@ -187,12 +187,130 @@ struct PlaybackPlannerTests {
         #expect(decision.audioTarget == nil)
         #expect(Self.query(decision, media)["VideoBitrate"] == "9360000")
 
-        let lossless = Self.media(audio: [Self.audio(1, "flac", channels: 6)], bitrate: 60_000_000)
-        let capped = Self.decide(lossless, PlaybackChoice(quality: .mbps10))
-        #expect(capped.audioTarget == .init(codec: "aac", channels: 6, bitrate: 384_000))
-        #expect(capped.notes.contains(.audioLossy))
         // Under a cap the source already fits, nothing changes.
         #expect(Self.decide(Self.media(bitrate: 4_000_000), PlaybackChoice(quality: .mbps10)).method == .directPlay)
+    }
+
+    /// The headset as measured (Quest 3): AC-3 and E-AC-3 decode to 5.1 and a
+    /// JOC track to 12 channels; no TrueHD, DTS or ALAC decoder.
+    static let quest3 = DeviceCapabilities(
+        containers: ["mp4", "mkv", "webm", "ts", "avi"],
+        video: [.init(codec: "h264", maxBitDepth: 8, maxWidth: 8192, maxHeight: 8192),
+                .init(codec: "hevc", maxBitDepth: 10, maxWidth: 8192, maxHeight: 8192),
+                .init(codec: "av1", maxBitDepth: 10, maxWidth: 8192, maxHeight: 8192)],
+        audio: [.init(codec: "aac", maxChannels: 8), .init(codec: "ac3", maxChannels: 6),
+                .init(codec: "eac3", maxChannels: 6), .init(codec: "flac", maxChannels: 8),
+                .init(codec: "opus", maxChannels: 8), .init(codec: "pcm", maxChannels: 8),
+                .init(codec: "vorbis", maxChannels: 8)],
+        dolbyVision: [5, 8], hdrDisplay: false)
+
+    static func onQuest(_ media: MediaDescription, _ choice: PlaybackChoice = PlaybackChoice()) -> PlaybackDecision {
+        decide(media, choice, quest3)
+    }
+
+    @Test(arguments: [("ac3", nil, 6), ("eac3", nil, 6), ("eac3", "DolbyAtmos", 6), ("eac3", "DolbyAtmos", 8)])
+    func dolbyTracksPlayAsTheyAreOnQuest(codec: String, spatial: String?, channels: Int) {
+        let decision = Self.onQuest(Self.media(audio: [Self.audio(1, codec, channels: channels, spatial: spatial)]))
+        #expect(decision.method == .directPlay)
+        #expect(decision.notes == (spatial == nil ? [] : [.objectAudioNotRendered]))
+    }
+
+    @Test(arguments: [("truehd", nil, 8), ("dts", "DTS-HD MA", 6), ("dts", "DTS", 6), ("alac", nil, 6)])
+    func whatQuestCannotDecodeIsConvertedLosslessly(codec: String, profile: String?, channels: Int) {
+        let decision = Self.onQuest(Self.media(audio: [Self.audio(1, codec, profile: profile, channels: channels)]))
+        #expect(decision.method == .audioTranscode)
+        #expect(decision.audioTarget == .init(codec: "flac", channels: channels, bitrate: nil))
+    }
+
+    @Test(arguments: [LibraryStreamQuality.mbps40, .mbps30, .mbps20, .mbps10])
+    func aCapWithRoomKeepsTheSoundLossless(quality: LibraryStreamQuality) {
+        for (codec, profile, channels) in [("truehd", nil, 8), ("dts", "DTS-HD MA", 6), ("dts", "DTS", 6), ("alac", nil, 8)]
+            as [(String, String?, Int)] {
+            let media = Self.media(audio: [Self.audio(1, codec, profile: profile, channels: channels)], bitrate: 80_000_000)
+            let decision = Self.onQuest(media, PlaybackChoice(quality: quality))
+            #expect(decision.audioTarget == .init(codec: "flac", channels: channels, bitrate: nil), "\(codec) at \(quality)")
+            #expect(!decision.notes.contains(.audioLossy) && !decision.notes.contains(.audioDownmixed))
+            // The picture gives up the bits the sound takes.
+            let video = Int(Self.query(decision, media)["VideoBitrate"] ?? "")!
+            #expect(video >= PlaybackPlanner.minimumVideoBitrate(quality))
+            #expect(video <= quality.maxBitrate! - 640_000)
+        }
+    }
+
+    @Test func theSmallerPictureBesideLosslessSoundIsSaid() {
+        var media = Self.media(audio: [Self.audio(1, "truehd", channels: 8)], bitrate: 80_000_000)
+        media.video?.width = 1920
+        media.video?.height = 1080
+        let low = Self.onQuest(media, PlaybackChoice(quality: .mbps10))
+        #expect(low.audioTarget?.codec == "flac")
+        #expect(low.videoTarget?.maxWidth == 1280 && low.videoTarget?.maxHeight == 720)
+        #expect(low.notes.contains(.videoDownscaled))
+        let high = Self.onQuest(media, PlaybackChoice(quality: .mbps20))
+        #expect(high.videoTarget?.maxWidth == 1920 && !high.notes.contains(.videoDownscaled))
+    }
+
+    @Test func aLosslessTrackThatFitsACapIsCopiedUntouched() {
+        let media = Self.media(audio: [Self.audio(1, "flac", channels: 6)], bitrate: 60_000_000)
+        let decision = Self.onQuest(media, PlaybackChoice(quality: .mbps10))
+        #expect(decision.method == .videoTranscode)
+        #expect(decision.audioTarget == nil)
+        #expect(Self.query(decision, media)["AllowAudioStreamCopy"] == "true")
+        // 10 Mbps less six channels of 24-bit 48 kHz FLAC.
+        let flacBits: Int = 4_147_200
+        #expect(Self.query(decision, media)["VideoBitrate"] == String(10_000_000 - flacBits))
+    }
+
+    @Test func theSourcesOwnBitrateDecidesWhatFits() {
+        var track = Self.audio(1, "truehd", channels: 8)
+        track.bitrate = 3_000_000
+        let media = Self.media(audio: [track], bitrate: 80_000_000)
+        let decision = Self.onQuest(media, PlaybackChoice(quality: .mbps10))
+        #expect(decision.audioTarget?.codec == "flac")
+        #expect(Self.query(decision, media)["VideoBitrate"] == "7000000")
+        track.bitrate = 9_000_000
+        #expect(Self.onQuest(Self.media(audio: [track], bitrate: 80_000_000), PlaybackChoice(quality: .mbps10))
+            .audioTarget?.codec == "aac")
+    }
+
+    @Test func aCapWithoutRoomEncodesAndSaysSo() {
+        let media = Self.media(audio: [Self.audio(1, "truehd", channels: 8)], bitrate: 80_000_000)
+        let decision = Self.onQuest(media, PlaybackChoice(quality: .mbps4))
+        #expect(decision.audioTarget?.codec == "aac")
+        #expect(decision.notes.contains(.audioLossy))
+        // Stereo still fits.
+        let stereo = Self.media(audio: [Self.audio(1, "flac")], bitrate: 80_000_000)
+        let small = Self.onQuest(stereo, PlaybackChoice(quality: .mbps4))
+        #expect(small.audioTarget == nil && !small.notes.contains(.audioLossy))
+    }
+
+    static func withObjects(_ first: MediaDescription.Audio, language: String = "eng") -> MediaDescription {
+        media(audio: [first, audio(2, "eac3", channels: 6, language: language, spatial: "DolbyAtmos")],
+              bitrate: 80_000_000)
+    }
+
+    @Test func anObjectTrackIsPlayedRatherThanALossyConversion() {
+        let lossless = Self.withObjects(Self.audio(1, "truehd", channels: 8, isDefault: true))
+        let low = Self.onQuest(lossless, PlaybackChoice(quality: .mbps4))
+        #expect(low.audio?.index == 2 && low.substitutedAudio == 1)
+        #expect(low.audioTarget == nil && low.audioOrdinal == 1)
+        #expect(!low.notes.contains(.audioLossy))
+        // A lossless conversion costs nothing, so the default stays.
+        for quality in [LibraryStreamQuality.auto, .mbps20] {
+            let high = Self.onQuest(lossless, PlaybackChoice(quality: quality))
+            #expect(high.audio?.index == 1 && high.substitutedAudio == nil, "\(quality)")
+        }
+        // Neither another language nor a picked track is swapped.
+        #expect(Self.onQuest(Self.withObjects(Self.audio(1, "truehd", channels: 8, isDefault: true), language: "fra"),
+                             PlaybackChoice(quality: .mbps4)).audio?.index == 1)
+        #expect(Self.onQuest(lossless, PlaybackChoice(quality: .mbps4, audioIndex: 1)).audio?.index == 1)
+        #expect(Self.onQuest(lossless, PlaybackChoice(quality: .mbps4, forceAudioConversion: true)).audio?.index == 1)
+    }
+
+    @Test func convertingAnObjectTrackSaysItsRenderingIsLost() {
+        let media = Self.media(audio: [Self.audio(1, "eac3", channels: 6, spatial: "DolbyAtmos")])
+        let decision = Self.onQuest(media, PlaybackChoice(forceAudioConversion: true))
+        #expect(decision.audioTarget?.channels == 6)
+        #expect(decision.notes.contains(.audioDownmixed))
     }
 
     @Test func pictureSubtitlesAreBurnedInOnlyWhenChosen() {
