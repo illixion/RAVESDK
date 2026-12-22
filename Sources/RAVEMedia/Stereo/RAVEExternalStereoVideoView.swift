@@ -21,6 +21,10 @@ import SwiftUI
 /// `speed` is the host clock's playback speed: the pump ticks faster with it
 /// so a faster speed shows more frames a second (60 fps at 2×, 120).
 ///
+/// `limitsAI3DPicture` holds AI 3D to 1080p60 (`Pseudo3DStereoEngine`); like
+/// `packedStereo` it is read when a source attaches, so a host that changes it
+/// gives a new source.
+///
 /// `onEngine` hands the host the engine that draws the picture (nil when the
 /// view goes), so a host with a bigger screen can borrow its plane
 /// (`Pseudo3DStereoEngine.lendPicture`/`reclaimPicture`) without reloading.
@@ -38,6 +42,7 @@ public struct RAVEExternalStereoVideoView: View {
     private let interpolatesFrames: Bool
     private let speed: Double
     private let sharedFields: SharedFieldProvider?
+    private let limitsAI3DPicture: Bool
     private let onProcessingBuffering: ((Bool) -> Void)?
     private let onPerformance: ((StereoPerformance) -> Void)?
     private let onFirstFrame: (() -> Void)?
@@ -52,6 +57,7 @@ public struct RAVEExternalStereoVideoView: View {
                 interpolatesFrames: Bool = false,
                 speed: Double = 1,
                 sharedFields: SharedFieldProvider? = nil,
+                limitsAI3DPicture: Bool = false,
                 onUnavailable: @escaping (Pseudo3DFailure?) -> Void,
                 onToggleChrome: @escaping () -> Void = {},
                 onPerformance: ((StereoPerformance) -> Void)? = nil,
@@ -68,6 +74,7 @@ public struct RAVEExternalStereoVideoView: View {
         self.interpolatesFrames = interpolatesFrames
         self.speed = speed
         self.sharedFields = sharedFields
+        self.limitsAI3DPicture = limitsAI3DPicture
         self.source = source
         self.settings = settings
         self.chromeOpen = chromeOpen
@@ -92,6 +99,7 @@ public struct RAVEExternalStereoVideoView: View {
                 engine.observeVideoSize(content: content)
                 engine.interpolatesFrames = interpolatesFrames
                 engine.sharedFields = sharedFields
+                engine.limitsAI3DPicture = limitsAI3DPicture
                 engine.setRate(Float(speed))
                 engine.attach(frameSource: source, packedStereo: packedStereo)
                 onEngine?(engine)
@@ -106,6 +114,7 @@ public struct RAVEExternalStereoVideoView: View {
         .onChange(of: ObjectIdentifier(source)) { _, _ in
             engine.interpolatesFrames = interpolatesFrames
             engine.sharedFields = sharedFields
+            engine.limitsAI3DPicture = limitsAI3DPicture
             engine.attach(frameSource: source, packedStereo: packedStereo)
         }
         .onChange(of: settings) { _, value in
