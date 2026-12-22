@@ -60,6 +60,8 @@
 #if canImport(WebKit)
 #if os(macOS)
 import AppKit
+#elseif canImport(UIKit)
+import UIKit
 #endif
 import Foundation
 import Observation
@@ -71,6 +73,18 @@ import WebKit
 @Observable
 public final class RAVEBrowserTab: Identifiable {
     public let id: UUID
+
+    /// Which browser a tab says it is, and the layout it asks sites for.
+    public enum Identity: Sendable {
+        /// Desktop Safari everywhere: what an app that drives or decorates
+        /// with a page wants, and what a headset wants.
+        case desktop
+        /// What Safari on this device does: the phone's mobile site on an
+        /// iPhone, the desktop one elsewhere, and `prefersDesktopSite` to
+        /// switch a phone tab over. Also turns on element fullscreen, which a
+        /// web view has off.
+        case platform
+    }
 
     /// What a tab restored from a previous launch knows before it has a page.
     public struct Snapshot: Equatable, Sendable {
@@ -192,6 +206,52 @@ public final class RAVEBrowserTab: Identifiable {
     /// features heard it. For the app's own downloads list.
     @ObservationIgnored public var onDownloadEnded: ((_ download: RAVEPageDownload, _ file: URL?, _ error: String?) -> Void)?
 
+    // MARK: - A browser's hooks
+
+    /// A link or redirect to a scheme a web view cannot show (`tel:`,
+    /// `mailto:`, `maps:`, an app's own). Nil leaves it to WebKit, which
+    /// fails to load it.
+    @ObservationIgnored public var externalURLHandler: ((URL) -> Void)?
+
+    /// A server asked for a name and password (HTTP Basic, Digest, NTLM).
+    /// Nil, or a nil answer, shows the server's refusal page.
+    @ObservationIgnored public var credentialPrompt: ((
+        _ space: URLProtectionSpace, _ previousFailures: Int
+    ) async -> URLCredential?)?
+
+    /// The page called `window.open` or a link targets a new window. Build a
+    /// tab with `adopting:` this configuration and return its web view, and
+    /// the two pages stay connected (`window.opener`, `postMessage`), which
+    /// sign-in pop-ups need. Nil, or a nil answer, falls back to
+    /// `onOpenInNewTab` with only the address.
+    @ObservationIgnored public var onOpenPopup: ((WKWebViewConfiguration, URL?) -> WKWebView?)?
+
+    /// The page called `window.close()` on a window it may close.
+    @ObservationIgnored public var onCloseRequested: (() -> Void)?
+
+    #if os(iOS)
+    /// The menu for a long press on a link. Nil (the default) leaves WebKit's
+    /// own menu in place.
+    @ObservationIgnored public var linkContextMenu: ((URL) -> UIContextMenuConfiguration?)? {
+        didSet {
+            delegate.linkContextMenu = linkContextMenu
+            // WebKit asks what its delegate implements once, when it is set.
+            webView?.uiDelegate = nil
+            webView?.uiDelegate = delegate
+        }
+    }
+    #endif
+
+    /// A `.platform` tab asking for the desktop site. Reloads the page.
+    public var prefersDesktopSite = false {
+        didSet {
+            guard prefersDesktopSite != oldValue, identity == .platform else { return }
+            delegate.wantsDesktopSite = prefersDesktopSite
+            webView?.customUserAgent = prefersDesktopSite ? Self.desktopUserAgent : nil
+            reload()
+        }
+    }
+
     // MARK: - Lifecycle state
 
     /// No web view and no content process — see the header.
@@ -208,6 +268,10 @@ public final class RAVEBrowserTab: Identifiable {
 
     @ObservationIgnored private let delegate = Delegate()
     @ObservationIgnored private let userAgentTail: String?
+    @ObservationIgnored private let identity: Identity
+    /// The configuration WebKit handed over for a pop-up, used for the first
+    /// web view only.
+    @ObservationIgnored private var adoptedConfiguration: WKWebViewConfiguration?
     @ObservationIgnored private let isInspectable: Bool
     /// KVO on the web view's own properties — see the header for why it is not
     /// merely a convenience over the navigation delegate.
@@ -248,6 +312,21 @@ public final class RAVEBrowserTab: Identifiable {
         "Version/\(ProcessInfo.processInfo.operatingSystemVersion.majorVersion).0 Safari/605.1.15"
     }
 
+    /// Safari on this device: `safariUserAgentTail`, except on a phone, where
+    /// the tail also carries the `Mobile` token sites key their layout on.
+    public static var deviceSafariUserAgentTail: String {
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            return "Version/\(ProcessInfo.processInfo.operatingSystemVersion.majorVersion).0 Mobile/15E148 Safari/604.1"
+        }
+        #endif
+        return safariUserAgentTail
+    }
+
+    nonisolated static var desktopUserAgent: String {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) " + safariUserAgentTail
+    }
+
     deinit { RAVELiveObjects.release("RAVEBrowserTab") }
 
     /// - Parameters:
@@ -264,7 +343,10 @@ public final class RAVEBrowserTab: Identifiable {
     ///   - hibernation: the sweeper that may take this tab's page while it is
     ///     hidden (`.shared`), or nil for a tab that is never hibernated by
     ///     anyone but its app. Only for an app that reports `setVisible`.
+    ///   - identity: see `Identity`.
+    ///   - adopting: the configuration from `onOpenPopup`, for the pop-up's tab.
     ///   - userAgentTail: appended to WebKit's user agent; nil leaves it alone.
+    ///     A `.platform` tab left at the default sends this device's Safari.
     ///   - isInspectable: from a paired Mac's Safari (Develop menu). The
     ///     instrument that cracked Meet's join-page stall in Raven — a live
     ///     console into the real page beats a build-log-rejoin loop by an order
@@ -275,6 +357,8 @@ public final class RAVEBrowserTab: Identifiable {
         features: [any RAVEPageFeature] = [],
         restoring: Snapshot? = nil,
         hibernation: RAVETabHibernation? = nil,
+        identity: Identity = .desktop,
+        adopting configuration: WKWebViewConfiguration? = nil,
         userAgentTail: String? = RAVEBrowserTab.safariUserAgentTail,
         isInspectable: Bool = true
     ) {
@@ -282,7 +366,10 @@ public final class RAVEBrowserTab: Identifiable {
         self.id = id
         self.dataStore = dataStore
         self.features = features
-        self.userAgentTail = userAgentTail
+        self.identity = identity
+        self.adoptedConfiguration = configuration
+        self.userAgentTail = identity == .platform && userAgentTail == Self.safariUserAgentTail
+            ? Self.deviceSafariUserAgentTail : userAgentTail
         self.isInspectable = isInspectable
         self.isHibernated = restoring != nil
         self.url = restoring?.url
@@ -295,7 +382,15 @@ public final class RAVEBrowserTab: Identifiable {
         frames.install(on: controller)
         for feature in features { feature.install(on: controller) }
 
-        delegate.onNavigationStateChanged = { [weak self] in self?.syncFromWebView() }
+        delegate.onNavigationStateChanged = { [weak self] in
+            guard let self else { return }
+            syncFromWebView()
+            // A navigation that ended without finishing or failing.
+            if isLoading, webView?.isLoading == false {
+                isLoading = false
+                progress = 0
+            }
+        }
         delegate.onLoadStarted = { [weak self] in self?.loadStarted() }
         delegate.onLoadFinished = { [weak self] in
             guard let self else { return }
@@ -324,6 +419,21 @@ public final class RAVEBrowserTab: Identifiable {
             if let onOpenInNewTab { onOpenInNewTab(url) } else { webView?.load(URLRequest(url: url)) }
         }
         delegate.onContentProcessTerminated = { [weak self] in self?.contentProcessTerminated() }
+        delegate.openExternal = { [weak self] url in
+            guard let handler = self?.externalURLHandler else { return false }
+            handler(url)
+            return true
+        }
+        delegate.credential = { [weak self] space, failures in
+            await self?.credentialPrompt?(space, failures)
+        }
+        delegate.asksForCredentials = { [weak self] in self?.credentialPrompt != nil }
+        delegate.openPopup = { [weak self] configuration, url in
+            guard let self, let child = onOpenPopup?(configuration, url) else { return nil }
+            for handler in eventHandlers { if let url { handler.openedWindow(url) } }
+            return child
+        }
+        delegate.onCloseRequested = { [weak self] in self?.onCloseRequested?() }
         delegate.mediaCapturePermission = { [weak self] origin, type in
             self?.mediaCapturePermission?(origin, type) ?? .prompt
         }
@@ -364,8 +474,12 @@ public final class RAVEBrowserTab: Identifiable {
     /// on every wake — the controller, the features and the delegate are the
     /// tab's, so this really is only the view and its wiring.
     private func buildPage() {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = dataStore
+        // A pop-up's page has to be built on the configuration WebKit handed
+        // over, which already names its opener's data store.
+        let adopted = adoptedConfiguration
+        adoptedConfiguration = nil
+        let configuration = adopted ?? WKWebViewConfiguration()
+        if adopted == nil { configuration.websiteDataStore = dataStore }
         // The one controller this tab ever has: its user scripts and every
         // feature's message handler are already on it.
         configuration.userContentController = controller
@@ -379,7 +493,8 @@ public final class RAVEBrowserTab: Identifiable {
         // `.desktop` deliberately. It does *not* change the user agent on
         // visionOS — `.recommended` reports the same "Intel Mac OS X" string,
         // measured — so this is about layout hints, not UA sniffing.
-        configuration.defaultWebpagePreferences.preferredContentMode = .desktop
+        configuration.defaultWebpagePreferences.preferredContentMode = identity == .desktop ? .desktop : .recommended
+        if identity == .platform { configuration.preferences.isElementFullscreenEnabled = true }
         // Appended rather than replacing the whole UA via `customUserAgent`, so
         // the platform and WebKit build stay whatever WebKit says they are and
         // keep tracking OS updates on their own.
@@ -387,6 +502,7 @@ public final class RAVEBrowserTab: Identifiable {
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.isInspectable = isInspectable
+        if identity == .platform, prefersDesktopSite { webView.customUserAgent = Self.desktopUserAgent }
         webView.navigationDelegate = delegate
         webView.uiDelegate = delegate
         webView.allowsBackForwardNavigationGestures = true
@@ -456,6 +572,13 @@ public final class RAVEBrowserTab: Identifiable {
         onLoadFinished = nil
         onContentProcessTerminated = nil
         onCaptureStateChanged = nil
+        externalURLHandler = nil
+        credentialPrompt = nil
+        onOpenPopup = nil
+        onCloseRequested = nil
+        #if os(iOS)
+        delegate.linkContextMenu = nil
+        #endif
     }
 
     // MARK: - Hibernation
@@ -882,6 +1005,32 @@ public final class RAVEBrowserTab: Identifiable {
         /// Whether anything would take a download; when not, a response the
         /// web view cannot show fails to load as it always did.
         var canDownload: (() -> Bool)?
+        var openExternal: ((URL) -> Bool)?
+        var asksForCredentials: (() -> Bool)?
+        var credential: ((URLProtectionSpace, Int) async -> URLCredential?)?
+        var openPopup: ((WKWebViewConfiguration, URL?) -> WKWebView?)?
+        var onCloseRequested: (() -> Void)?
+        var wantsDesktopSite = false
+        #if os(iOS)
+        var linkContextMenu: ((URL) -> UIContextMenuConfiguration?)?
+
+        override func responds(to selector: Selector!) -> Bool {
+            if selector == #selector(WKUIDelegate.webView(_:contextMenuConfigurationForElement:completionHandler:)) {
+                return linkContextMenu != nil
+            }
+            return super.responds(to: selector)
+        }
+
+        func webView(
+            _ webView: WKWebView, contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo,
+            completionHandler: @escaping @MainActor @Sendable (UIContextMenuConfiguration?) -> Void
+        ) {
+            completionHandler(elementInfo.linkURL.flatMap { linkContextMenu?($0) })
+        }
+        #endif
+
+        /// Schemes a web view loads or handles itself.
+        static let webSchemes: Set<String> = ["http", "https", "about", "data", "blob", "file", "javascript"]
         var onResponse: ((RAVEPageResponse) -> Void)?
         #if os(macOS)
         var chooseFiles: ((RAVEPageFileRequest, WKWebView) async -> [URL]?)?
@@ -944,9 +1093,17 @@ public final class RAVEBrowserTab: Identifiable {
         /// it; everything else navigates, as with no delegate method.
         func webView(
             _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+            preferences: WKWebpagePreferences,
+            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
         ) {
-            decisionHandler(navigationAction.shouldPerformDownload && canDownload?() == true ? .download : .allow)
+            if wantsDesktopSite { preferences.preferredContentMode = .desktop }
+            if let url = navigationAction.request.url, let scheme = url.scheme?.lowercased(),
+               !Self.webSchemes.contains(scheme), openExternal?(url) == true {
+                decisionHandler(.cancel, preferences)
+                return
+            }
+            decisionHandler(navigationAction.shouldPerformDownload && canDownload?() == true ? .download : .allow,
+                            preferences)
         }
 
         func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
@@ -1095,10 +1252,15 @@ public final class RAVEBrowserTab: Identifiable {
             for navigationAction: WKNavigationAction,
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-                onOpenInNewTab?(url)
-            }
+            guard navigationAction.targetFrame == nil else { return nil }
+            let url = navigationAction.request.url
+            if let child = openPopup?(configuration, url) { return child }
+            if let url { onOpenInNewTab?(url) }
             return nil
+        }
+
+        func webViewDidClose(_ webView: WKWebView) {
+            onCloseRequested?()
         }
 
         private func reportFailure(_ error: any Error) {
@@ -1107,6 +1269,12 @@ public final class RAVEBrowserTab: Identifiable {
             // clicking through before the previous load settled — and are not
             // worth showing anyone.
             guard !(nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled) else {
+                return
+            }
+            // "Frame load interrupted": the response became a download, or the
+            // navigation was handed elsewhere. Nothing failed, but it is over.
+            guard !(nsError.domain == "WebKitErrorDomain" && nsError.code == 102) else {
+                onNavigationStateChanged?()
                 return
             }
             // Domain and code alongside the message: `localizedDescription` for
@@ -1136,6 +1304,19 @@ public final class RAVEBrowserTab: Identifiable {
             completionHandler: @escaping @MainActor @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
         ) {
             let space = challenge.protectionSpace
+            let passwordMethods = [NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest,
+                                   NSURLAuthenticationMethodNTLM]
+            if passwordMethods.contains(space.authenticationMethod), asksForCredentials?() == true {
+                let failures = challenge.previousFailureCount
+                Task { @MainActor in
+                    if let credential = await self.credential?(space, failures) {
+                        completionHandler(.useCredential, credential)
+                    } else {
+                        completionHandler(.performDefaultHandling, nil)
+                    }
+                }
+                return
+            }
             guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust, let trust = space.serverTrust else {
                 completionHandler(.performDefaultHandling, nil)
                 return

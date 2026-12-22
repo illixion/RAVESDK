@@ -119,6 +119,12 @@ spatial**, and nothing unique to a site:
   (about:blank before release, never `stopLoading()` after it), capture state, media
   permission (`.prompt` unless the app answers). Its header carries Raven's measurements;
   read it before changing any of that. Shown through `RAVEWebViewHost`.
+- **Browser-app hooks are opt-in**, so other consumers behave as before. `identity: .platform`
+  (default `.desktop`) gives the device's own Safari user agent and content mode, with
+  `prefersDesktopSite` per tab. `externalURLHandler` gets non-web schemes, `credentialPrompt`
+  answers HTTP authentication, `onOpenPopup` returns a real child web view (so `window.opener`
+  works; build it with `adopting:`), `onCloseRequested` is `window.close()`, and iOS
+  `linkContextMenu` replaces WebKit's link menu.
 - **`RAVEPageFeature`** is the seam. A tab's features install their scripts and handlers
   once, at birth, on the tab's one `WKUserContentController`, **in the order the app lists
   them**: that order is the script order, and the scripts that wrap `getUserMedia` chain in

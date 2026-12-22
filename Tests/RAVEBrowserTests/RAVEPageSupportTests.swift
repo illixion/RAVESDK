@@ -242,11 +242,14 @@ final class FixtureSchemeHandler: NSObject, WKURLSchemeHandler {
             "webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:",
             "webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:",
             "webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:",
+            "webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:",
+            "webViewDidClose:",
         ] {
             #expect(ui.responds(to: NSSelectorFromString(selector)), "\(selector)")
         }
         for selector in [
-            "webView:decidePolicyForNavigationAction:decisionHandler:",
+            "webView:decidePolicyForNavigationAction:preferences:decisionHandler:",
+            "webView:didReceiveAuthenticationChallenge:completionHandler:",
             "webView:decidePolicyForNavigationResponse:decisionHandler:",
             "webView:navigationAction:didBecomeDownload:",
             "webView:navigationResponse:didBecomeDownload:",
