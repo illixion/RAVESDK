@@ -73,6 +73,28 @@ struct QuestLiveJellyfinTests {
             _ = try await run("stopEncoding", ["playSessionID": converted["playSessionID"] ?? ""])
         }
 
+        // TrueHD beside an E-AC-3 object track: the level is the video's bitrate
+        // and the sound is converted losslessly, until the lowest levels, where
+        // the object track is sent as it is. The dev server encodes no HEVC, so
+        // the picture arrives at the size predicted for H.264.
+        if let both = items(movies).first(where: { ($0["name"] as? String)?.hasPrefix("DolbyElement4K") == true })?["id"] as? String {
+            let capabilities = try JSONSerialization.jsonObject(with: JSONEncoder().encode(PlaybackPlannerTests.quest3))
+            for (quality, sound, substituted) in [("mbps40", "fLaC", false), ("mbps20", "fLaC", false),
+                                                  ("mbps10", "fLaC", false), ("mbps4", "ec-3", true)] {
+                let plan = try await run("playback", ["itemID": both, "capabilities": capabilities, "quality": quality])
+                let streaming = try #require(plan["streaming"] as? [String: Any])
+                #expect((streaming["substitutedAudio"] != nil) == substituted, "\(quality)")
+                let video = try #require(streaming["video"] as? [String: Any])
+                let width = try #require((video["fallbackWidth"] ?? video["targetWidth"]) as? Int)
+                var request = URLRequest(url: try #require(URL(string: plan["url"] as? String ?? "")))
+                request.setValue(base["authorization"] as? String, forHTTPHeaderField: "Authorization")
+                let playlist = String(decoding: try await URLSession.shared.data(for: request).0, as: UTF8.self)
+                #expect(playlist.contains(sound), "\(quality): \(playlist)")
+                #expect(playlist.contains("RESOLUTION=\(width)x"), "\(quality) expected \(width): \(playlist)")
+                _ = try await run("stopEncoding", ["playSessionID": plan["playSessionID"] ?? ""])
+            }
+        }
+
         // A movie the run may change: restored below.
         let target = try #require(items(movies).first {
             ($0["name"] as? String)?.hasPrefix("Caption") == true

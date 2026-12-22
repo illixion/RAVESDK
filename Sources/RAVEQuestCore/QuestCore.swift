@@ -35,6 +35,8 @@ struct Command: Decodable, Sendable {
     var trackIndex: Int?
     var waiting: Bool?
     var hasFrame: Bool?
+    /// The player has been ready to play this stream at least once.
+    var started: Bool?
     var sourceBitrate: Int?
     var startIndex: Int?
     var limit: Int?
@@ -56,6 +58,11 @@ struct Command: Decodable, Sendable {
     var capabilities: DeviceCapabilities?
     var audioIndex: Int?
     var audioLanguage: String?
+    var audioPreference: LibraryAudioPreference?
+    /// The throughput the player has measured, bits a second.
+    var linkBitrate: Int?
+    /// What the current stream's sound costs, bits a second.
+    var audioBitrate: Int?
     var subtitleIndex: Int?
     var forceRemux: Bool?
     var forceAudioConversion: Bool?
@@ -252,6 +259,8 @@ actor StallDecisions {
         var stream: String
         var streamStarted: Date
         var lastStep = Date.distantPast
+        /// The player has had enough of this stream to play it.
+        var started = false
     }
     private var sessions: [String: State] = [:]
 
@@ -264,19 +273,56 @@ actor StallDecisions {
         // report says nothing about it and would cut a stall short.
         guard c.operation == "stall" || c.operation == "seekGrace" else { return nil }
         var state = sessions[key] ?? State(stream: stream, streamStarted: now)
-        if state.stream != stream { state.stream = stream; state.streamStarted = now }
-        if c.operation == "seekGrace" { state.monitor.restartGrace(at: now); sessions[key] = state; return nil }
-        let stalled = state.monitor.update(waiting: c.waiting ?? false, at: now)
+        if state.stream != stream { state.stream = stream; state.streamStarted = now; state.started = false }
+        if c.operation == "seekGrace" {
+            state.monitor.restartGrace(at: now)
+            // A seek or a return to the player before it started loads anew.
+            if !state.started { state.streamStarted = now }
+            sessions[key] = state
+            return nil
+        }
+        // Until playback has started there is nothing to rebuffer: the first
+        // buffer gets the startup allowance (a server's encoder needs long),
+        // not the stall rules.
+        let started = c.started ?? c.hasFrame ?? false
+        // The player loads the stream anew, after an error say.
+        if !started, state.started { state.started = false; state.streamStarted = now }
+        var stalled = false
+        if started {
+            state.started = true
+            stalled = state.monitor.update(waiting: c.waiting ?? false, at: now)
+        } else {
+            state.monitor.restartGrace(at: now)
+        }
         let allowance = StreamStallMonitor.startupTimeout(transcoding: c.transcoding ?? false)
-        let startup = !(c.hasFrame ?? false) && now.timeIntervalSince(state.streamStarted) >= allowance
+        let startup = !started && now.timeIntervalSince(state.streamStarted) >= allowance
         if !(c.paused ?? false), now.timeIntervalSince(state.lastStep) >= StreamStallMonitor.settleTime, stalled || startup {
             state.lastStep = now
             state.monitor.noteStepped(at: now)
             sessions[key] = state
-            return LibraryStreamQuality.stepDown(from: c.quality, sourceBitrate: c.sourceBitrate)
+            return Self.step(c)
         }
         sessions[key] = state
         return nil
+    }
+
+    /// The level to fall to. Where the link was measured it has to carry the
+    /// picture and the sound together, so levels that can't are passed over;
+    /// at the bottom, the same level is asked for again with less sound.
+    private static func step(_ c: Command) -> LibraryStreamQuality? {
+        let next = LibraryStreamQuality.stepDown(from: c.quality, sourceBitrate: c.sourceBitrate)
+        guard let link = c.linkBitrate, link > 0, let sound = c.audioBitrate else { return next }
+        let usable = link / 5 * 4
+        guard var level = next else {
+            let video = c.quality?.maxBitrate ?? c.sourceBitrate ?? 0
+            return sound > PlaybackPlanner.stereoCeiling && video + sound > usable ? c.quality : nil
+        }
+        let least = min(sound, PlaybackPlanner.surroundCeiling)
+        while (level.maxBitrate ?? 0) + least > usable,
+              let lower = LibraryStreamQuality.stepDown(from: level, sourceBitrate: c.sourceBitrate) {
+            level = lower
+        }
+        return level
     }
 }
 
@@ -551,8 +597,11 @@ private func home(user: String, client: JellyfinHTTP) async throws -> [String: A
         resume: resume.map { orderingEntry($0, resume: true) },
         nextUp: next.map { orderingEntry($0, resume: false) },
         watchedEpisodes: watched.map { orderingEntry($0, resume: false) })
-    let nextByID = Dictionary((resume + next).map { ($0.Id, $0) }, uniquingKeysWith: { first, _ in first })
-    let orderedNext = orderedIDs.compactMap { nextByID[$0] }
+    // Continue Watching already shows what is partly watched: Up Next is the
+    // rest. A show whose resume point is the newer one isn't repeated there.
+    let resumeIDs = Set(resume.map(\.Id))
+    let nextByID = Dictionary(next.map { ($0.Id, $0) }, uniquingKeysWith: { first, _ in first })
+    let orderedNext = orderedIDs.filter { !resumeIDs.contains($0) }.compactMap { nextByID[$0] }
     if !orderedNext.isEmpty { shelves.append(shelf("up-next", "Up Next", orderedNext)) }
     if !movies.isEmpty { shelves.append(shelf("recent-movies", "Recently Added Movies", movies)) }
     if !shows.isEmpty { shelves.append(shelf("recent-shows", "Recently Added Shows", shows)) }
@@ -625,14 +674,16 @@ private func description(of source: Source) -> MediaDescription {
         bitrate: source.Bitrate,
         video: picture.map {
             .init(codec: $0.Codec ?? "", width: $0.Width ?? 0, height: $0.Height ?? 0, bitDepth: $0.BitDepth,
-                  pixelFormat: $0.PixelFormat, rangeType: $0.VideoRangeType ?? "SDR", bitrate: $0.BitRate)
+                  pixelFormat: $0.PixelFormat, rangeType: $0.VideoRangeType ?? "SDR", bitrate: $0.BitRate,
+                  frameRate: $0.RealFrameRate ?? $0.AverageFrameRate ?? 0)
         },
         audio: streams.filter { $0.Type == "Audio" }.compactMap { track in
             guard let index = track.Index else { return nil }
             return .init(index: index, codec: track.Codec ?? "", profile: track.Profile, channels: track.Channels ?? 2,
                          language: track.Language ?? "", name: track.DisplayTitle ?? track.Title ?? track.Language ?? "Audio",
                          isDefault: track.IsDefault ?? false, isExternal: track.IsExternal ?? false,
-                         spatialFormat: track.AudioSpatialFormat == "None" ? nil : track.AudioSpatialFormat)
+                         spatialFormat: track.AudioSpatialFormat == "None" ? nil : track.AudioSpatialFormat,
+                         bitrate: track.BitRate, sampleRate: track.SampleRate, bitDepth: track.BitDepth)
         },
         subtitles: streams.filter { $0.Type == "Subtitle" }.compactMap { track in
             track.Index.map { .init(index: $0, codec: track.Codec ?? "") }
@@ -702,17 +753,12 @@ private func mediaInfo(_ c: Command, client: JellyfinHTTP) async throws -> [Stri
     guard let source = item.MediaSources?.first else { throw CoreFailure.noSource }
     let media = description(of: source)
     let video = source.MediaStreams?.first { $0.Type == "Video" }
-    var choice = PlaybackChoice(quality: c.quality ?? .auto, audioIndex: c.audioIndex,
-                                audioLanguage: c.audioLanguage ?? "", subtitleIndex: c.subtitleIndex)
+    let choice = PlaybackChoice(quality: c.quality ?? .auto, audioIndex: c.audioIndex,
+                                audioLanguage: c.audioLanguage ?? "",
+                                audioPreference: c.audioPreference ?? .automatic, linkBitrate: c.linkBitrate,
+                                subtitleIndex: c.subtitleIndex)
     let decision = PlaybackPlanner.decide(media, capabilities: c.capabilities, choice: choice)
     let spatial = c.flat == true ? nil : await spatialStream(client, itemID: itemID, source: source, video: video)
-    let levels = LibraryStreamQuality.allCases.map { quality -> [String: Any] in
-        choice.quality = quality
-        let level = PlaybackPlanner.decide(media, capabilities: c.capabilities, choice: choice)
-        var value = streamingJSON(level, media: media)
-        value["quality"] = quality.rawValue
-        return value
-    }
     var reply: [String: Any] = [
         "itemID": itemID, "sourceID": source.Id, "container": source.Container ?? "",
         "bitrate": source.Bitrate ?? 0, "sizeBytes": source.Size ?? 0,
@@ -720,7 +766,9 @@ private func mediaInfo(_ c: Command, client: JellyfinHTTP) async throws -> [Stri
         "audioTracks": audioTracksJSON(media, streams: source.MediaStreams, capabilities: c.capabilities),
         "subtitles": subtitleTracksJSON(source), "chapters": chaptersJSON(item),
         "streaming": spatial != nil ? spatialStreamingJSON() : streamingJSON(decision, media: media),
-        "levels": levels,
+        "levels": levelsJSON(media, capabilities: c.capabilities, choice: choice),
+        "audioFormats": audioFormatsJSON(media, capabilities: c.capabilities, choice: choice),
+        "audioFormat": choice.audioPreference.rawValue,
     ]
     if let video { reply["video"] = videoFactsJSON(video, stereo: item.Video3DFormat ?? "Mono") }
     if let audio = decision.audio { reply["audioIndex"] = audio.index }
@@ -755,23 +803,64 @@ private func streamingJSON(_ decision: PlaybackDecision, media: MediaDescription
                                       "converted": decision.videoTarget != nil]
         if let target = decision.videoTarget {
             picture["targetCodec"] = target.codec
-            picture["targetWidth"] = target.maxWidth
-            picture["targetHeight"] = target.maxHeight
+            // What should arrive, and what a server without HEVC would send.
+            picture["targetWidth"] = target.width
+            picture["targetHeight"] = target.height
             picture["targetBitrate"] = target.bitrate
+            if let width = target.h264Width, let height = target.h264Height {
+                picture["fallbackWidth"] = width
+                picture["fallbackHeight"] = height
+            }
         }
         value["video"] = picture
     }
-    if let audio = decision.audio {
-        var sound: [String: Any] = ["index": audio.index, "codec": audio.codec, "profile": audio.profile ?? "",
-                                    "channels": audio.channels, "converted": decision.audioTarget != nil]
-        if let target = decision.audioTarget {
-            sound["targetCodec"] = target.codec
-            sound["targetChannels"] = target.channels
-        }
-        value["audio"] = sound
-    }
+    if let sound = soundJSON(decision) { value["audio"] = sound }
+    if let reason = decision.preferenceReason { value["audioFormatReason"] = reason.rawValue }
     if let index = decision.burnSubtitleIndex { value["subtitleBurnIn"] = index }
+    if let index = decision.substitutedAudio { value["substitutedAudio"] = index }
     return value
+}
+
+private func soundJSON(_ decision: PlaybackDecision) -> [String: Any]? {
+    guard let audio = decision.audio else { return nil }
+    var sound: [String: Any] = ["index": audio.index, "codec": audio.codec, "profile": audio.profile ?? "",
+                                "channels": audio.channels, "converted": decision.audioTarget != nil]
+    if let target = decision.audioTarget {
+        sound["targetCodec"] = target.codec
+        sound["targetChannels"] = target.channels
+    }
+    if let bitrate = decision.audioBitrate { sound["bitrate"] = bitrate }
+    return sound
+}
+
+/// Each way the sound can be asked for, whether this title and device can do
+/// it, and what it would send. A poor link is the plan's to say, not this.
+private func audioFormatsJSON(_ media: MediaDescription, capabilities: DeviceCapabilities?,
+                              choice: PlaybackChoice) -> [[String: Any]] {
+    var choice = choice
+    choice.quality = .original
+    choice.linkBitrate = nil
+    return LibraryAudioPreference.allCases.map { preference in
+        choice.audioPreference = preference
+        let decision = PlaybackPlanner.decide(media, capabilities: capabilities, choice: choice)
+        var value: [String: Any] = ["format": preference.rawValue]
+        if let reason = decision.preferenceReason { value["reason"] = reason.rawValue }
+        if let sound = soundJSON(decision) { value["audio"] = sound }
+        return value
+    }
+}
+
+/// What each quality level would do with this title, so a player can say what
+/// choosing or falling to one costs before it happens.
+private func levelsJSON(_ media: MediaDescription, capabilities: DeviceCapabilities?,
+                        choice: PlaybackChoice) -> [[String: Any]] {
+    var choice = choice
+    return LibraryStreamQuality.allCases.map { quality in
+        choice.quality = quality
+        var value = streamingJSON(PlaybackPlanner.decide(media, capabilities: capabilities, choice: choice), media: media)
+        value["quality"] = quality.rawValue
+        return value
+    }
 }
 
 /// A plan for one server stream: its URL, its own play session id, and what the
@@ -815,6 +904,7 @@ private func playback(_ c: Command, client: JellyfinHTTP) async throws -> [Strin
         return plan
     }
     let choice = PlaybackChoice(quality: quality, audioIndex: c.audioIndex, audioLanguage: c.audioLanguage ?? "",
+                                audioPreference: c.audioPreference ?? .automatic, linkBitrate: c.linkBitrate,
                                 subtitleIndex: c.subtitleIndex, forceRemux: c.forceRemux ?? false,
                                 forceAudioConversion: c.forceAudioConversion ?? false,
                                 forceVideoConversion: c.forceVideoConversion ?? false)
@@ -833,11 +923,16 @@ private func playback(_ c: Command, client: JellyfinHTTP) async throws -> [Strin
     plan["height"] = video?.Height ?? 1080
     plan["codec"] = video?.Codec ?? "unknown"
     plan["bitrate"] = source.Bitrate ?? 0
+    // A quality level is a video bitrate, so falling from one starts at the video's.
+    plan["videoBitrate"] = video?.BitRate ?? source.Bitrate ?? 0
+    plan["audioFormats"] = audioFormatsJSON(media, capabilities: c.capabilities, choice: choice)
+    plan["audioFormat"] = choice.audioPreference.rawValue
     plan["stereo"] = item.Video3DFormat ?? "Mono"
     plan["subtitles"] = subtitleTracksJSON(source)
     plan["playMethod"] = direct ? "DirectPlay" : decision.method == .remux ? "DirectStream" : "Transcode"
     plan["transcoding"] = !direct
     plan["streaming"] = streamingJSON(decision, media: media)
+    plan["levels"] = levelsJSON(media, capabilities: c.capabilities, choice: choice)
     if let audio = decision.audio { plan["audioIndex"] = audio.index }
     if let ordinal = decision.audioOrdinal { plan["audioOrdinal"] = ordinal }
     return plan
