@@ -60,6 +60,8 @@ struct Command: Decodable, Sendable {
     var forceRemux: Bool?
     var forceAudioConversion: Bool?
     var forceVideoConversion: Bool?
+    /// Play spatial video as the file has it (one eye) instead of having it converted.
+    var flat: Bool?
     var stashKey: String?
     var page: Int?
     var duration: Double?
@@ -72,7 +74,7 @@ struct Command: Decodable, Sendable {
         case "health", "parseSubtitles", "skip", "stall", "seekGrace": 5_000
         case "started", "progress", "stopped", "stopEncoding": 15_000
         case "home": 45_000
-        case "playback": 60_000
+        case "playback", "mediaInfo": 60_000
         case "subtitles", "subtitleFile": 120_000
         default: 30_000
         }
@@ -124,6 +126,7 @@ private struct Source: Codable, Sendable {
     let Id: String
     let Container: String?
     let Bitrate: Int?
+    let Size: Int64?
     let MediaStreams: [Stream]?
 }
 private struct Stream: Codable, Sendable {
@@ -145,6 +148,27 @@ private struct Stream: Codable, Sendable {
     let Channels: Int?
     let IsExternal: Bool?
     let AudioSpatialFormat: String?
+    let ChannelLayout: String?
+    let SampleRate: Int?
+    let RealFrameRate: Double?
+    let AverageFrameRate: Double?
+    let DvProfile: Int?
+}
+/// What the server says it is doing for one of its sessions (GET Sessions).
+private struct ServerSession: Decodable {
+    struct Transcoding: Decodable {
+        let IsVideoDirect: Bool?
+        let IsAudioDirect: Bool?
+        let VideoCodec: String?
+        let AudioCodec: String?
+        let AudioChannels: Int?
+        let Bitrate: Int?
+        let Width: Int?
+        let Height: Int?
+        let HardwareAccelerationType: String?
+        let TranscodeReasons: [String]?
+    }
+    let TranscodingInfo: Transcoding?
 }
 private struct Page: Decodable { let Items: [Item]; let TotalRecordCount: Int? }
 private struct SegmentPage: Decodable { let Items: [Segment]? }
@@ -308,38 +332,66 @@ func execute(_ c: Command) async throws -> [String: Any] {
     }
     guard let server = c.server, let url = URL(string: server),
           ["http", "https"].contains(url.scheme), url.host != nil else { throw CoreFailure.invalidCommand }
-    if c.operation == "stashPictures" || c.operation == "stashAlbums" {
+    if ["stashPictures", "stashAlbums", "stashTest"].contains(c.operation) {
         return try await stash(c, server: url)
     }
     return try await jellyfin(c, client: JellyfinHTTP(baseURL: url, authorization: c.authorization ?? ""))
 }
 
 private func stash(_ c: Command, server url: URL) async throws -> [String: Any] {
+    if c.operation == "stashTest" {
+        let version = try await stashData(c, server: url, query: "query { version { version } }", variables: nil,
+                                          as: StashVersion.self)
+        return ["version": version.version.version ?? ""]
+    }
     let albums = c.operation == "stashAlbums"
     let query = albums ? StashPhotoGraphQL.galleries : StashPhotoGraphQL.images
     let limit = min(max(c.limit ?? 40, 1), 100)
-    var variables = ["filter": StashPhotoGraphQL.pageFilter(
+    var filter = StashPhotoGraphQL.pageFilter(
         page: max(c.page ?? 1, 1), size: limit, query: c.text, albums: albums
-    )]
+    )
+    if let sort = c.sortBy, stashSortKeys.contains(sort) {
+        filter["sort"] = sort
+        filter["direction"] = c.sortDescending == true ? "DESC" : "ASC"
+    }
+    var variables: [String: Any] = ["filter": filter]
     if let gallery = c.parentID, !albums {
         variables["image_filter"] = ["galleries": StashPhotoGraphQL.galleryCriterion(ids: [gallery])]
     }
+    if albums {
+        let result = try await stashData(c, server: url, query: query, variables: variables,
+                                         as: StashPhotoGraphQL.FindGalleriesResponse.self).findGalleries
+        return ["count": result.count, "items": result.galleries.map { gallery -> [String: Any] in
+            ["id": gallery.id, "title": gallery.displayName, "thumbnail": gallery.cover?.paths?.thumbnail ?? "",
+             "count": gallery.image_count ?? 0]
+        }]
+    }
+    let result = try await stashData(c, server: url, query: query, variables: variables,
+                                     as: StashPhotoGraphQL.FindImagesResponse.self).findImages
+    return ["count": result.count, "items": result.images.map { image -> [String: Any] in
+        ["id": image.id, "title": image.title ?? "", "image": image.paths.image ?? "",
+         "thumbnail": image.paths.thumbnail ?? image.paths.image ?? "",
+         "width": image.files?.first?.width ?? 0, "height": image.files?.first?.height ?? 0,
+         "date": image.date ?? image.created_at ?? ""]
+    }]
+}
+
+private let stashSortKeys: Set<String> = ["created_at", "date", "title", "rating", "filesize", "random",
+                                          "updated_at", "images_count"]
+
+private struct StashVersion: Decodable {
+    struct Version: Decodable { let version: String? }
+    let version: Version
+}
+
+private func stashData<Value: Decodable>(_ c: Command, server url: URL, query: String,
+                                         variables: [String: Any]?, as type: Value.Type) async throws -> Value {
     var request = try StashPhotoGraphQL.request(server: url, apiKey: c.stashKey, query: query, variables: variables)
     request.timeoutInterval = 20
     let (data, response) = try await URLSession.shared.data(for: request)
     let status = (response as? HTTPURLResponse)?.statusCode ?? -1
     guard (200..<300).contains(status) else { throw CoreFailure.stashHTTP(status) }
-    if albums {
-        let result = try JSONDecoder().decode(StashResponse<StashPhotoGraphQL.FindGalleriesResponse>.self, from: data).data.findGalleries
-        return ["count": result.count, "items": result.galleries.map { gallery in
-            ["id": gallery.id, "title": gallery.displayName, "thumbnail": gallery.cover?.paths?.thumbnail ?? ""]
-        }]
-    }
-    let result = try JSONDecoder().decode(StashResponse<StashPhotoGraphQL.FindImagesResponse>.self, from: data).data.findImages
-    return ["count": result.count, "items": result.images.map { image in
-        ["id": image.id, "title": image.title ?? "", "image": image.paths.image ?? "",
-         "thumbnail": image.paths.thumbnail ?? image.paths.image ?? ""]
-    }]
+    return try JSONDecoder().decode(StashResponse<Value>.self, from: data).data
 }
 
 private func jellyfin(_ c: Command, client: JellyfinHTTP) async throws -> [String: Any] {
@@ -414,6 +466,10 @@ private func jellyfin(_ c: Command, client: JellyfinHTTP) async throws -> [Strin
         return try await segments(c, client: client)
     case "playback":
         return try await playback(c, client: client)
+    case "mediaInfo":
+        return try await mediaInfo(c, client: client)
+    case "transcodingInfo":
+        return try await transcodingInfo(c, client: client)
     case "stopEncoding":
         // Ends a transcode a newer stream replaced.
         let session = try requireID(c.playSessionID)
@@ -575,7 +631,8 @@ private func description(of source: Source) -> MediaDescription {
         })
 }
 
-private func audioTracksJSON(_ media: MediaDescription, capabilities: DeviceCapabilities?) -> [[String: Any]] {
+private func audioTracksJSON(_ media: MediaDescription, streams: [Stream]?,
+                             capabilities: DeviceCapabilities?) -> [[String: Any]] {
     let embedded = media.audio.filter { !$0.isExternal }
     return media.audio.map { track in
         var value: [String: Any] = [
@@ -586,8 +643,93 @@ private func audioTracksJSON(_ media: MediaDescription, capabilities: DeviceCapa
         ]
         if let ordinal = embedded.firstIndex(where: { $0.index == track.index }) { value["ordinal"] = ordinal }
         if let spatial = track.spatialFormat { value["spatialFormat"] = spatial }
+        if let stream = streams?.first(where: { $0.Index == track.index }) {
+            if let layout = stream.ChannelLayout { value["layout"] = layout }
+            if let rate = stream.SampleRate { value["sampleRate"] = rate }
+            if let rate = stream.BitRate { value["bitrate"] = rate }
+        }
         return value
     }
+}
+
+private func subtitleTracksJSON(_ source: Source) -> [[String: Any]] {
+    (source.MediaStreams ?? []).filter { $0.Type == "Subtitle" }.map { track in
+        let kind = MediaDescription.Subtitle(index: track.Index ?? -1, codec: track.Codec ?? "")
+        return ["index": kind.index, "name": track.DisplayTitle ?? track.Language ?? "Subtitle",
+                "codec": kind.codec,
+                // Text is drawn by the player; pictures have to be burned into the video.
+                "playable": kind.isText, "burnIn": kind.isImage,
+                "forced": track.IsForced ?? false, "language": track.Language ?? ""]
+    }
+}
+
+private func chaptersJSON(_ item: Item) -> [[String: Any]] {
+    (item.Chapters ?? []).map { ["title": $0.Name ?? "", "start": seconds($0.StartPositionTicks)] }
+}
+
+private func videoFactsJSON(_ stream: Stream, stereo: String) -> [String: Any] {
+    var value: [String: Any] = [
+        "codec": stream.Codec ?? "", "profile": stream.Profile ?? "", "width": stream.Width ?? 0,
+        "height": stream.Height ?? 0, "bitDepth": stream.BitDepth ?? 8,
+        "frameRate": stream.RealFrameRate ?? stream.AverageFrameRate ?? 0,
+        "range": stream.VideoRangeType ?? "SDR", "pixelFormat": stream.PixelFormat ?? "",
+        "bitrate": stream.BitRate ?? 0, "stereo": stereo,
+    ]
+    if let profile = stream.DvProfile { value["dolbyVisionProfile"] = profile }
+    return value
+}
+
+private func spatialStreamingJSON() -> [String: Any] {
+    ["method": PlaybackMethod.videoTranscode.rawValue,
+     "reasons": [ConversionReason.spatialVideo.rawValue], "notes": [String]()]
+}
+
+/// What a title is and how it would reach this device, at every quality,
+/// without starting a stream.
+private func mediaInfo(_ c: Command, client: JellyfinHTTP) async throws -> [String: Any] {
+    let user = try requireID(c.userID), itemID = try requireID(c.itemID)
+    let item = try JSONDecoder().decode(Item.self, from: await client.data("Users/\(user)/Items/\(itemID)"))
+    guard let source = item.MediaSources?.first else { throw CoreFailure.noSource }
+    let media = description(of: source)
+    let video = source.MediaStreams?.first { $0.Type == "Video" }
+    var choice = PlaybackChoice(quality: c.quality ?? .auto, audioIndex: c.audioIndex,
+                                audioLanguage: c.audioLanguage ?? "", subtitleIndex: c.subtitleIndex)
+    let decision = PlaybackPlanner.decide(media, capabilities: c.capabilities, choice: choice)
+    let spatial = c.flat == true ? nil : await spatialStream(client, itemID: itemID, source: source, video: video)
+    let levels = LibraryStreamQuality.allCases.map { quality -> [String: Any] in
+        choice.quality = quality
+        let level = PlaybackPlanner.decide(media, capabilities: c.capabilities, choice: choice)
+        var value = streamingJSON(level, media: media)
+        value["quality"] = quality.rawValue
+        return value
+    }
+    var reply: [String: Any] = [
+        "itemID": itemID, "sourceID": source.Id, "container": source.Container ?? "",
+        "bitrate": source.Bitrate ?? 0, "sizeBytes": source.Size ?? 0,
+        "runtimeSeconds": seconds(item.RunTimeTicks), "spatialVideo": spatial != nil,
+        "audioTracks": audioTracksJSON(media, streams: source.MediaStreams, capabilities: c.capabilities),
+        "subtitles": subtitleTracksJSON(source), "chapters": chaptersJSON(item),
+        "streaming": spatial != nil ? spatialStreamingJSON() : streamingJSON(decision, media: media),
+        "levels": levels,
+    ]
+    if let video { reply["video"] = videoFactsJSON(video, stereo: item.Video3DFormat ?? "Mono") }
+    if let audio = decision.audio { reply["audioIndex"] = audio.index }
+    return reply
+}
+
+/// The server's own account of the stream this device is being sent.
+private func transcodingInfo(_ c: Command, client: JellyfinHTTP) async throws -> [String: Any] {
+    guard let device = deviceID(in: c) else { throw CoreFailure.invalidCommand }
+    let sessions = try JSONDecoder().decode([ServerSession].self, from: await client.data(
+        "Sessions", query: [URLQueryItem(name: "deviceId", value: device)]))
+    guard let info = sessions.compactMap(\.TranscodingInfo).first else { return ["transcoding": NSNull()] }
+    return ["transcoding": [
+        "videoDirect": info.IsVideoDirect ?? false, "audioDirect": info.IsAudioDirect ?? false,
+        "videoCodec": info.VideoCodec ?? "", "audioCodec": info.AudioCodec ?? "",
+        "audioChannels": info.AudioChannels ?? 0, "bitrate": info.Bitrate ?? 0,
+        "width": info.Width ?? 0, "height": info.Height ?? 0,
+        "hardware": info.HardwareAccelerationType ?? "", "reasons": info.TranscodeReasons ?? [],
+    ] as [String: Any]]
 }
 
 /// What is being played and what is being converted, for the player to show.
@@ -641,13 +783,14 @@ private func playback(_ c: Command, client: JellyfinHTTP) async throws -> [Strin
         "authorization": c.authorization ?? "", "name": item.Name ?? "Untitled", "sourceID": source.Id,
         "playSessionID": session, "quality": quality.rawValue, "position": c.position ?? resume,
         "runtimeSeconds": seconds(item.RunTimeTicks),
-        "audioTracks": audioTracksJSON(media, capabilities: c.capabilities),
+        "audioTracks": audioTracksJSON(media, streams: source.MediaStreams, capabilities: c.capabilities),
+        "chapters": chaptersJSON(item),
     ]
     // A spatial video (MV-HEVC, from a Vision Pro or iPhone) decodes here
     // as its left eye only. The plugin streams it side by side instead,
     // converting as it plays; whatever quality was asked for, that
     // stream is the only 3D one.
-    if let spatial = await spatialStream(client, itemID: itemID, source: source, video: video) {
+    if c.flat != true, let spatial = await spatialStream(client, itemID: itemID, source: source, video: video) {
         plan["url"] = client.request(spatial.playlist!).url!.absoluteString
         plan["width"] = spatial.width ?? 3840
         plan["height"] = spatial.height ?? 1920
@@ -658,8 +801,7 @@ private func playback(_ c: Command, client: JellyfinHTTP) async throws -> [Strin
         plan["spatialVideo"] = true
         plan["playMethod"] = "Transcode"
         plan["transcoding"] = true
-        plan["streaming"] = ["method": PlaybackMethod.videoTranscode.rawValue,
-                             "reasons": [ConversionReason.spatialVideo.rawValue], "notes": [String]()] as [String: Any]
+        plan["streaming"] = spatialStreamingJSON()
         return plan
     }
     let choice = PlaybackChoice(quality: quality, audioIndex: c.audioIndex, audioLanguage: c.audioLanguage ?? "",
@@ -676,20 +818,13 @@ private func playback(_ c: Command, client: JellyfinHTTP) async throws -> [Strin
         path = "Videos/\(itemID)/master.m3u8"
         query += PlaybackPlanner.query(decision, media: media)
     }
-    let subtitles = (source.MediaStreams ?? []).filter { $0.Type == "Subtitle" }.map { track -> [String: Any] in
-        let kind = MediaDescription.Subtitle(index: track.Index ?? -1, codec: track.Codec ?? "")
-        return ["index": kind.index, "name": track.DisplayTitle ?? track.Language ?? "Subtitle",
-                // Text is drawn by the player; pictures have to be burned into the video.
-                "playable": kind.isText, "burnIn": kind.isImage,
-                "forced": track.IsForced ?? false, "language": track.Language ?? ""]
-    }
     plan["url"] = client.request(path, query: query).url!.absoluteString
     plan["width"] = video?.Width ?? 1920
     plan["height"] = video?.Height ?? 1080
     plan["codec"] = video?.Codec ?? "unknown"
     plan["bitrate"] = source.Bitrate ?? 0
     plan["stereo"] = item.Video3DFormat ?? "Mono"
-    plan["subtitles"] = subtitles
+    plan["subtitles"] = subtitleTracksJSON(source)
     plan["playMethod"] = direct ? "DirectPlay" : decision.method == .remux ? "DirectStream" : "Transcode"
     plan["transcoding"] = !direct
     plan["streaming"] = streamingJSON(decision, media: media)

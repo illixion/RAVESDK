@@ -35,18 +35,42 @@ struct QuestPlaybackTests {
         let albums = #"{"data":{"findGalleries":{"count":1,"galleries":[{"id":"7","folder":{"path":"/photos/Trip"},"image_count":1}]}}}"#
         StubJellyfin.reset(item: nil, spatial: .status(404), graphql: .json(albums))
         let albumPage = try await Self.call(["operation": "stashAlbums", "server": Self.server])
-        let albumEntries = try #require(albumPage["items"] as? [[String: String]])
+        let albumEntries = try #require(albumPage["items"] as? [[String: Any]])
         #expect(albumPage["count"] as? Int == 1)
-        #expect(albumEntries.first?["title"] == "Trip")
+        #expect(albumEntries.first?["title"] as? String == "Trip")
+        #expect(albumEntries.first?["count"] as? Int == 1)
         #expect(StubJellyfin.requestedPaths == ["/graphql"])
 
-        let pictures = #"{"data":{"findImages":{"count":1,"images":[{"id":"41","paths":{"image":"/image/41"}}]}}}"#
+        let pictures = #"{"data":{"findImages":{"count":1,"images":[{"id":"41","date":"2024-05-01","files":[{"width":40,"height":30}],"paths":{"image":"/image/41"}}]}}}"#
         StubJellyfin.reset(item: nil, spatial: .status(404), graphql: .json(pictures))
         let photoPage = try await Self.call(["operation": "stashPictures", "server": Self.server, "parentID": "7"])
-        let photoEntries = try #require(photoPage["items"] as? [[String: String]])
-        #expect(photoEntries.first?["image"] == "/image/41")
-        #expect(photoEntries.first?["thumbnail"] == "/image/41")
+        let photoEntries = try #require(photoPage["items"] as? [[String: Any]])
+        #expect(photoEntries.first?["image"] as? String == "/image/41")
+        #expect(photoEntries.first?["thumbnail"] as? String == "/image/41")
+        #expect(photoEntries.first?["width"] as? Int == 40)
+        #expect(photoEntries.first?["height"] as? Int == 30)
+        #expect(photoEntries.first?["date"] as? String == "2024-05-01")
         #expect(StubJellyfin.requestedPaths == ["/graphql"])
+    }
+
+    @Test func stashSortIsAllowListedAndTheConnectionCanBeTested() async throws {
+        StubJellyfin.reset(item: nil, spatial: .status(404),
+                           graphql: .json(#"{"data":{"findImages":{"count":0,"images":[]}}}"#))
+        _ = try await Self.call(["operation": "stashPictures", "server": Self.server, "sortBy": "title"])
+        var filter = try Self.stashFilter()
+        #expect(filter["sort"] as? String == "title")
+        #expect(filter["direction"] as? String == "ASC")
+        _ = try await Self.call(["operation": "stashPictures", "server": Self.server, "sortBy": "drop table"])
+        filter = try Self.stashFilter()
+        #expect(filter["sort"] as? String == "created_at")
+        #expect(filter["direction"] as? String == "DESC")
+
+        StubJellyfin.reset(item: nil, spatial: .status(404), graphql: .json(#"{"data":{"version":{"version":"v0.28.1"}}}"#))
+        let version = try await Self.call(["operation": "stashTest", "server": Self.server])
+        #expect(version["version"] as? String == "v0.28.1")
+        StubJellyfin.reset(item: nil, spatial: .status(404), graphql: .status(401))
+        let refused = try await Self.call(["operation": "stashTest", "server": Self.server])
+        #expect(refused["errorCode"] as? String == "http_401")
     }
 
     // MARK: - Spatial video through the plugin

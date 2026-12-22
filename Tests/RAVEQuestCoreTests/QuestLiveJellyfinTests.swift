@@ -66,6 +66,10 @@ struct QuestLiveJellyfinTests {
             request.setValue(base["authorization"] as? String, forHTTPHeaderField: "Authorization")
             let playlist = String(decoding: try await URLSession.shared.data(for: request).0, as: UTF8.self)
             #expect(playlist.contains("hvc1") && playlist.contains("fLaC"), "\(playlist)")
+            let facts = try await run("mediaInfo", ["itemID": dts, "capabilities": capabilities])
+            #expect((facts["video"] as? [String: Any])?["codec"] as? String == "hevc")
+            #expect((facts["levels"] as? [[String: Any]])?.isEmpty == false)
+            _ = try await run("transcodingInfo", [:])
             _ = try await run("stopEncoding", ["playSessionID": converted["playSessionID"] ?? ""])
         }
 

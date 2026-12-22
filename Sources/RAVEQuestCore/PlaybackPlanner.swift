@@ -267,33 +267,42 @@ enum PlaybackPlanner {
             return min(max(1, track.channels), decoder ?? fallback)
         }
         let lossless = capabilities == nil || capabilities?.audio.contains { $0.codec == "flac" } == true
-        if !capped, lossless, segments == "mp4" {
+        let count = channels("aac", default: 6)
+        // Lossless unless that would mean losing channels AAC can keep.
+        if !capped, lossless, segments == "mp4", channels("flac", default: 8) >= count {
             return .init(codec: "flac", channels: channels("flac", default: 8), bitrate: nil)
         }
-        let count = channels("aac", default: 6)
         return .init(codec: "aac", channels: count, bitrate: count > 6 ? 512_000 : count > 2 ? 384_000 : 256_000)
     }
 
     private static func videoTarget(_ video: MediaDescription.Video, media: MediaDescription,
                                     capabilities: DeviceCapabilities?,
                                     quality: LibraryStreamQuality?) -> PlaybackDecision.VideoTarget {
-        let decoder = capabilities?.video.filter { $0.codec == "h264" }
+        // An HDR picture is asked for as HEVC, which can carry ten bits.
+        let keepsDepth = isHDR(video.rangeType)
+            && capabilities?.video.contains { $0.codec == "hevc" && $0.maxBitDepth >= 10 } != false
+        let codec = keepsDepth ? "hevc" : "h264"
+        let decoder = capabilities?.video.filter { $0.codec == codec }
         var width = video.width > 0 ? video.width : 3840
         var height = video.height > 0 ? video.height : 2160
         width = min(width, decoder?.map(\.maxWidth).max() ?? width)
         height = min(height, decoder?.map(\.maxHeight).max() ?? height)
         if let quality, let maxWidth = quality.maxWidth, let maxHeight = quality.maxHeight, let cap = quality.maxBitrate {
-            return .init(codec: "h264", maxWidth: min(width, maxWidth), maxHeight: min(height, maxHeight),
+            return .init(codec: codec, maxWidth: min(width, maxWidth), maxHeight: min(height, maxHeight),
                          bitrate: max(500_000, cap - 640_000))
         }
-        // No cap was asked for: enough H.264 to stand in for the source.
+        // No cap was asked for: enough bits to stand in for the source.
         let source = video.bitrate ?? media.bitrate ?? 0
         let efficient = ["hevc", "av1", "vp9"].contains(videoCodecName(video.codec))
         let pixels = width * height
         let floor = pixels > 2560 * 1440 ? 40_000_000 : pixels > 1920 * 1080 ? 24_000_000
             : pixels > 1280 * 720 ? 12_000_000 : pixels > 854 * 480 ? 6_000_000 : 3_000_000
         let scaled = Int(Double(source) * (efficient ? 1.7 : 1.2))
-        return .init(codec: "h264", maxWidth: width, maxHeight: height, bitrate: min(80_000_000, max(floor, scaled)))
+        return .init(codec: codec, maxWidth: width, maxHeight: height, bitrate: min(80_000_000, max(floor, scaled)))
+    }
+
+    static func isHDR(_ rangeType: String) -> Bool {
+        !["", "SDR", "Unknown"].contains(rangeType)
     }
 
     private static func notes(_ media: MediaDescription, _ decision: PlaybackDecision,
@@ -311,7 +320,7 @@ enum PlaybackPlanner {
         }
         if let video = media.video {
             let range = video.rangeType
-            let hdr = range != "SDR" && range != "Unknown" && !range.isEmpty
+            let hdr = isHDR(range)
             if let target = decision.videoTarget {
                 if hdr { notes.append(.hdrConvertedToSDR) }
                 if target.maxWidth < video.width || target.maxHeight < video.height { notes.append(.videoDownscaled) }
@@ -331,7 +340,13 @@ enum PlaybackPlanner {
         func add(_ name: String, _ value: String) { items.append(URLQueryItem(name: name, value: value)) }
         add("SegmentContainer", decision.segmentContainer)
         if let target = decision.videoTarget {
-            add("VideoCodec", target.codec)
+            // H.264 stands in where the server doesn't encode HEVC.
+            if target.codec == "hevc" {
+                add("VideoCodec", "hevc,h264")
+                add("hevc-rangetype", "SDR,HDR10,HLG")
+            } else {
+                add("VideoCodec", target.codec)
+            }
             add("AllowVideoStreamCopy", "false")
             add("VideoBitrate", String(target.bitrate))
             add("MaxWidth", String(target.maxWidth))

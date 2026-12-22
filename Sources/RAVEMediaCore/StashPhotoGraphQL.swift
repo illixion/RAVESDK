@@ -40,6 +40,8 @@ public enum StashPhotoGraphQL {
             images {
                 id
                 title
+                date
+                created_at
                 rating100
                 o_counter
                 paths {
@@ -128,6 +130,9 @@ public enum StashPhotoGraphQL {
     public struct StashImage: Codable, Sendable {
         public let id: String
         public let title: String?
+        /// The picture's own date (`yyyy-MM-dd`), and when Stash added it.
+        public let date: String?
+        public let created_at: String?
         public let rating100: Int?
         public let o_counter: Int?
         public let paths: StashImagePaths
