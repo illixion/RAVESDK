@@ -209,19 +209,24 @@ public extension View {
     /// Shows the welcome card the first time this view appears in the app's life, and the nudge the
     /// first time it appears (or the app becomes active) 24 hours or more after that. Put it on the
     /// root view; each card records that it ran as soon as it shows, so neither repeats.
-    func raveSupportWelcome(_ config: RAVESupportConfig) -> some View {
-        modifier(RAVESupportWelcome(config: config))
+    /// `onPresentationChange` tells the app while a card is up, for content that would draw
+    /// over a sheet (RealityKit views raised out of a visionOS window).
+    func raveSupportWelcome(_ config: RAVESupportConfig,
+                            onPresentationChange: ((Bool) -> Void)? = nil) -> some View {
+        modifier(RAVESupportWelcome(config: config, onPresentationChange: onPresentationChange))
     }
 }
 
 struct RAVESupportWelcome: ViewModifier {
     let config: RAVESupportConfig
+    let onPresentationChange: ((Bool) -> Void)?
     @State private var showing: RAVESupportCard.Kind?
     @Environment(\.scenePhase) private var scenePhase
 
     func body(content: Content) -> some View {
         content
             .task { evaluate() }
+            .onChange(of: showing != nil) { _, presented in onPresentationChange?(presented) }
             .onChange(of: scenePhase) { _, phase in if phase == .active { evaluate() } }
             .sheet(item: $showing) { kind in
                 RAVESupportCard(config, kind: kind) { showing = nil }
