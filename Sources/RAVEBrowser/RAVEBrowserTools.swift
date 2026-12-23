@@ -553,12 +553,24 @@ public enum RAVEBrowserTools {
     }
 
     public static func tabEndpoints(prefix: String = "", host: TabHost) -> [DebugEndpoint] {
+        tabEndpoints(prefix: prefix, context: []) { [weak host] _ in
+            guard let host else { throw DebugError.unavailable("the browser is gone") }
+            return host
+        }
+    }
+
+    /// The tab tools when each call has its own tabs, say one window per
+    /// caller: `host` picks them from the call's arguments, among them
+    /// `context`, which every tool here takes.
+    public static func tabEndpoints(
+        prefix: String = "", context: [DebugParameter],
+        host: @escaping @MainActor @Sendable (DebugArguments) throws -> TabHost
+    ) -> [DebugEndpoint] {
         let o = Options(prefix: prefix)
         return [
             .query(o.name("tabs"), "The tabs you can use: id, title, address, which is active, and their profile.",
-                   trace: .never) { [weak host] _ in
-                guard let host else { throw DebugError.unavailable("the browser is gone") }
-                return TabsReply(tabs: host.tabs())
+                   parameters: context, trace: .never) { arguments in
+                TabsReply(tabs: try host(arguments).tabs())
             },
             .command(o.name("tabOpen"),
                      "Open a tab, at `url` or blank, and make it the one the other tools act on (unless background). "
@@ -569,26 +581,25 @@ public enum RAVEBrowserTools {
                         .string("url", "an absolute URL"),
                         .string("profile", "throwaway (or omitted for the session's disposable profile), shared, or a disposable profile's name"),
                         .boolean("background", "open it without making it the active tab", default: false),
-                     ], timeout: .seconds(110)) { [weak host] arguments in
-                guard let host else { throw DebugError.unavailable("the browser is gone") }
+                     ] + context, timeout: .seconds(110)) { arguments in
                 let url = try arguments.string("url").map { text -> URL in
                     guard let url = URL(string: text), url.scheme != nil else {
                         throw DebugError.invalidArgument("not a URL: \(text)", hint: "pass an absolute URL, e.g. https://example.com/")
                     }
                     return url
                 }
-                return try await host.openTab(url: url, profile: arguments.string("profile"),
+                return try await host(arguments).openTab(url: url, profile: arguments.string("profile"),
                                               background: arguments.bool("background") == true)
             },
             .command(o.name("tabClose"), "Close a tab.",
-                     parameters: [.string("tab", "its id from \(o.name("tabs"))", required: true)]) { [weak host] arguments in
-                guard let host else { throw DebugError.unavailable("the browser is gone") }
+                     parameters: [.string("tab", "its id from \(o.name("tabs"))", required: true)] + context) { arguments in
+                let host = try host(arguments)
                 try host.closeTab(try arguments.requireString("tab"))
                 return TabsReply(tabs: host.tabs())
             },
             .command(o.name("tabSelect"), "Make a tab the one the other tools act on.",
-                     parameters: [.string("tab", "its id from \(o.name("tabs"))", required: true)]) { [weak host] arguments in
-                guard let host else { throw DebugError.unavailable("the browser is gone") }
+                     parameters: [.string("tab", "its id from \(o.name("tabs"))", required: true)] + context) { arguments in
+                let host = try host(arguments)
                 try host.selectTab(try arguments.requireString("tab"))
                 return TabsReply(tabs: host.tabs())
             },
@@ -596,9 +607,8 @@ public enum RAVEBrowserTools {
                      parameters: [
                         .integer("width", "window content width in points", required: true, range: 320...7_680),
                         .integer("height", "window content height in points", required: true, range: 240...4_320),
-                     ]) { [weak host] arguments in
-                guard let host else { throw DebugError.unavailable("the browser is gone") }
-                return try host.resize(width: try arguments.requireInt("width"), height: try arguments.requireInt("height"))
+                     ] + context) { arguments in
+                return try host(arguments).resize(width: try arguments.requireInt("width"), height: try arguments.requireInt("height"))
             },
         ]
     }
