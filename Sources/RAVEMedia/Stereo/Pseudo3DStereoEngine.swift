@@ -230,20 +230,44 @@ public final class Pseudo3DStereoEngine {
     public private(set) var showsDoubledFrames = false
     private var spatialAudioSceneIdentifier: String?
     private var playerItem: AVPlayerItem? {
-        didSet { playerItem?.preferredMaximumResolution = preferredMaximumResolution }
+        didSet { playerItem?.preferredMaximumResolution = appliedMaximumResolution }
     }
     /// The largest picture an adaptive (HLS) source may choose; zero leaves
     /// it to the player. A host lowers it when the conversion can't keep up.
     public var preferredMaximumResolution: CGSize = .zero {
         didSet {
             guard preferredMaximumResolution != oldValue, let playerItem else { return }
-            playerItem.preferredMaximumResolution = preferredMaximumResolution
-            for copy in looper?.loopingPlayerItems ?? [] { copy.preferredMaximumResolution = preferredMaximumResolution }
+            playerItem.preferredMaximumResolution = appliedMaximumResolution
+            for copy in looper?.loopingPlayerItems ?? [] { copy.preferredMaximumResolution = appliedMaximumResolution }
             // The player keeps what it has buffered (up to a minute or more)
             // at the old size; a seek to the playhead drops it, and the new
             // cap shows within about a second (measured on Apple's HLS sample).
             if Self.isLower(preferredMaximumResolution, than: oldValue) { seek(to: currentTime) }
         }
+    }
+    /// Holds AI 3D to `AI3DLimits` (1080p60): the picture is decoded no
+    /// bigger, an adaptive stream is asked for no rendition above it, the pump
+    /// draws at most 60 frames a second and Smooth Motion doubles nothing that
+    /// would pass it. A packed stereo pair is not AI 3D and is left alone, as
+    /// is 2D playback elsewhere. Off unless the host turns it on.
+    @ObservationIgnored public var limitsAI3DPicture = false {
+        didSet {
+            guard oldValue != limitsAI3DPicture, packedLayout == nil else { return }
+            pump?.setFrameInterval(pumpFrameInterval)
+            // A player of our own is rebuilt, since its frame output is fixed.
+            // A host's source is read when it attaches.
+            reloadDepthPipeline()
+        }
+    }
+    /// Whether the limit applies to what is loaded now.
+    private var isLimited: Bool { limitsAI3DPicture && packedLayout == nil }
+    /// What `preferredMaximumResolution` and the limit leave an adaptive source.
+    private var appliedMaximumResolution: CGSize {
+        guard isLimited else { return preferredMaximumResolution }
+        let side = CGFloat(AI3DLimits.maximumSquareSide)
+        guard preferredMaximumResolution != .zero else { return CGSize(width: side, height: side) }
+        return CGSize(width: min(preferredMaximumResolution.width, side),
+                      height: min(preferredMaximumResolution.height, side))
     }
 
     /// Whether `cap` allows less than `previous` (zero is no cap).
@@ -1182,7 +1206,9 @@ public final class Pseudo3DStereoEngine {
             // The copies may have been made already.
             followCurrentLoopCopy()
         } else {
-            playerSource = AVPlayerFrameSource(output: output, item: item, upgradesForHDR: true)
+            let source = AVPlayerFrameSource(output: output, item: item, upgradesForHDR: true)
+            source.limitsPicture = isLimited
+            playerSource = source
         }
         let frameSource = interpolating(playerSource, packedStereo: packedStereo)
         showsDoubledFrames = frameSource is InterpolatingFrameSource
@@ -1334,7 +1360,7 @@ public final class Pseudo3DStereoEngine {
                 guard let item, !Task.isCancelled else { return }
                 if let (criteria, hertz, source, measured, plain) = await Self.criteria(
                     for: item, rateHint: hint, doublingLimit: doublingLimit, speed: speed,
-                    frameFormat: self?.frameFormat) {
+                    frameFormat: self?.frameFormat, rateLimit: self?.isLimited == true ? AI3DLimits.maximumFrameRate : nil) {
                     if measured {
                         agreeing = agreeing?.rate == hertz ? (hertz, agreeing!.count + 1) : (hertz, 1)
                         guard agreeing!.count >= 3 else {
@@ -1363,7 +1389,7 @@ public final class Pseudo3DStereoEngine {
     /// The criteria, the rate shown, the source's (snapped) rate, and
     /// whether that was measured rather than stated.
     private static func criteria(for item: AVPlayerItem, rateHint: Double?, doublingLimit: Double?,
-                                 speed: Double, frameFormat: CMVideoFormatDescription?
+                                 speed: Double, frameFormat: CMVideoFormatDescription?, rateLimit: Double? = nil
     ) async -> (AVDisplayCriteria, Double, Double, measured: Bool, plain: Bool)? {
         guard let track = item.tracks.first(where: { $0.assetTrack?.mediaType == .video }) else { return nil }
         var rate = 0.0
@@ -1390,7 +1416,7 @@ public final class Pseudo3DStereoEngine {
         guard abs(snapped - rate) < 0.5 else { return nil }
         // A source too fast to double passes through as it came.
         let doubles = doublingLimit.map { snapped < $0 } ?? false
-        let shown = PlaybackFrameRate.shown(source: snapped, doubled: doubles, speed: speed)
+        let shown = min(PlaybackFrameRate.shown(source: snapped, doubled: doubles, speed: speed), rateLimit ?? .infinity)
         var plain = false
         if format == nil { format = frameFormat }
         if format == nil {
@@ -1424,8 +1450,13 @@ public final class Pseudo3DStereoEngine {
             // depth model, which VideoToolbox's shares, and its frames carry
             // their motion, which the pump moves each in-between frame's
             // depth along (`MidFrameDepth`).
-            return InterpolatingFrameSource.wrappingIfSupported(
+            let wrapped = InterpolatingFrameSource.wrappingIfSupported(
                 source, engine: .gpu, providesMotion: true, sharedFields: sharedFields)
+            // Under the 1080p60 limit only what doubles to at most 60 fps.
+            if isLimited, let doubling = wrapped as? InterpolatingFrameSource {
+                doubling.sourceFrameRateLimit = AI3DLimits.maximumFrameRate / 2 + 1
+            }
+            return wrapped
         }
         // Half-width or half-height eyes work as they are: fields are scaled
         // to each eye's stored size, and the track is made from those eyes.
@@ -1526,6 +1557,7 @@ public final class Pseudo3DStereoEngine {
         refitBurstTask?.cancel()
 
         let startHostTime = restartRendererTimeline()
+        (frameSource as? PictureLimitingFrameSource)?.limitsPicture = isLimited
 
         let sizeCallback: @Sendable (CGSize) -> Void = { [weak self] size in
             Task { @MainActor in
@@ -1625,7 +1657,8 @@ public final class Pseudo3DStereoEngine {
     /// a 50-60 fps source is doubled (`doublesFastSource`).
     private var pumpFrameInterval: Double {
         let base = doublesFastSource ? PlaybackFrameRate.maximum : PlaybackFrameRate.normalDrawRate
-        return 1 / PlaybackFrameRate.drawRate(base: base, speed: Double(startRate))
+        let rate = PlaybackFrameRate.drawRate(base: base, speed: Double(startRate))
+        return 1 / (isLimited ? min(rate, AI3DLimits.maximumFrameRate) : rate)
     }
 
     public func setLoopBounds(a: Double?, b: Double?) { loopA = a; loopB = b }
@@ -1748,7 +1781,7 @@ public final class Pseudo3DStereoEngine {
         }
         for copy in looper.loopingPlayerItems where loopCopySources[ObjectIdentifier(copy)] == nil {
             copy.applySpatialAudioPolicy(sceneIdentifier: spatialAudioSceneIdentifier)
-            copy.preferredMaximumResolution = preferredMaximumResolution
+            copy.preferredMaximumResolution = appliedMaximumResolution
             copy.attachAudioEQ(player: player) { [weak self, weak copy] result in
                 guard let self, let copy, self.player?.currentItem === copy else { return }
                 self.onAudioEQResult?(result)
@@ -1765,7 +1798,9 @@ public final class Pseudo3DStereoEngine {
             })
             let output = Self.makeVideoOutput()
             copy.add(output)
-            loopCopySources[ObjectIdentifier(copy)] = AVPlayerFrameSource(output: output, item: copy, upgradesForHDR: true)
+            let source = AVPlayerFrameSource(output: output, item: copy, upgradesForHDR: true)
+            source.limitsPicture = isLimited
+            loopCopySources[ObjectIdentifier(copy)] = source
         }
         followCurrentLoopCopy()
     }
