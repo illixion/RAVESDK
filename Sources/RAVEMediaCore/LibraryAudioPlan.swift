@@ -171,7 +171,7 @@ public enum LibraryAudioPlanner {
     public static func select(_ tracks: [LibraryAudioStream], index: Int?, language: String = "") -> LibraryAudioStream? {
         if let index, let track = tracks.first(where: { $0.index == index }) { return track }
         if !language.isEmpty {
-            let spoken = tracks.filter { $0.language.caseInsensitiveCompare(language) == .orderedSame }
+            let spoken = tracks.filter { LibraryLanguage.matches($0.language, language) }
             if let track = spoken.first(where: \.isDefault) ?? spoken.first { return track }
         }
         return tracks.first(where: \.isDefault) ?? tracks.first
@@ -371,7 +371,7 @@ public enum LibraryAudioPlanner {
     /// Whether `other` can play instead of `track`: the same language, the
     /// same film sound (not a commentary), and no fewer of its channels.
     static func stands(_ other: LibraryAudioStream, for track: LibraryAudioStream) -> Bool {
-        !other.isExternal && other.language.caseInsensitiveCompare(track.language) == .orderedSame
+        !other.isExternal && LibraryLanguage.matches(other.language, track.language)
             && !other.name.lowercased().contains("comment") && other.channels >= min(track.channels, 6)
     }
 
@@ -393,7 +393,7 @@ public enum LibraryAudioPlanner {
     static func objectTrack(in tracks: [LibraryAudioStream], instead chosen: LibraryAudioStream,
                             decoders: [LibraryAudioDecoder]?) -> LibraryAudioStream? {
         let fitting = tracks.filter {
-            $0.isJOC && !$0.isExternal && $0.language.caseInsensitiveCompare(chosen.language) == .orderedSame
+            $0.isJOC && !$0.isExternal && LibraryLanguage.matches($0.language, chosen.language)
                 && problem($0, decoders: decoders) == nil
         }
         return fitting.first(where: \.isDefault) ?? fitting.first
