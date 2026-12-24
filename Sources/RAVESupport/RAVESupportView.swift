@@ -25,6 +25,9 @@ import SwiftUI
 #if os(macOS)
 import AppKit
 #endif
+#if os(tvOS)
+import CoreImage.CIFilterBuiltins
+#endif
 
 public struct RAVESupportCard: View {
     /// Which copy and artwork the card uses.
@@ -34,6 +37,9 @@ public struct RAVESupportCard: View {
     private let kind: Kind
     private let onDismiss: (() -> Void)?
     @Environment(\.openURL) private var openURL
+    #if os(tvOS)
+    @State private var showingQR = false
+    #endif
 
     /// `onDismiss` adds the way-out button used by the sheets; the inline card leaves it nil.
     public init(_ config: RAVESupportConfig, kind: Kind = .inline, onDismiss: (() -> Void)? = nil) {
@@ -184,10 +190,28 @@ public struct RAVESupportCard: View {
 
     // MARK: Shared
 
-    /// The sponsor button, or on tvOS (no browser) the address to visit.
+    /// The sponsor button, or on tvOS (no browser, and no AirDrop or share sheet to send the link
+    /// with) a focusable button that shows the address and a QR code to scan with a phone. It has to
+    /// be a button: a card of plain text has nothing for the focus engine to land on, so in a
+    /// Settings list the card could never be scrolled into view to read (2026-12-24).
     @ViewBuilder private var sponsorAction: some View {
         #if os(tvOS)
-        Text(config.sponsorURL.absoluteString).font(.callout).foregroundStyle(.secondary)
+        Button {
+            showingQR = true
+        } label: {
+            Label("Show QR Code", systemImage: "qrcode")
+        }
+        .sheet(isPresented: $showingQR) {
+            VStack(spacing: 32) {
+                Text("Sponsor on GitHub").font(.title.bold())
+                if let image = Self.qr(config.sponsorURL.absoluteString) {
+                    image.interpolation(.none).resizable().frame(width: 420, height: 420)
+                }
+                Text(config.sponsorURL.absoluteString).font(.callout).foregroundStyle(.secondary)
+                Button("Done") { showingQR = false }
+            }
+            .padding(60)
+        }
         #else
         Button {
             openURL(config.sponsorURL)
@@ -203,6 +227,16 @@ public struct RAVESupportCard: View {
         }
         #endif
     }
+
+    #if os(tvOS)
+    private static func qr(_ text: String) -> Image? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 10, y: 10)),
+              let cgImage = CIContext().createCGImage(output, from: output.extent) else { return nil }
+        return Image(decorative: cgImage, scale: 1)
+    }
+    #endif
 }
 
 public extension View {
