@@ -17,10 +17,14 @@ public struct RAVEPlayerControlState: Equatable, Sendable {
     /// Stretches of the timeline marked under the scrubber: an intro, the
     /// credits, a sponsor segment.
     public var markedRanges: [ClosedRange<Double>]
+    /// The colour of each marked range, by index. A range without one (the list
+    /// is shorter, or empty) is drawn yellow.
+    public var markedRangeColors: [Color]
 
     public init(currentTime: Double, duration: Double, bufferedUntil: Double = 0,
                 isPlaying: Bool, isMuted: Bool, volume: Double? = nil, markers: [Double] = [],
-                details: String? = nil, markedRanges: [ClosedRange<Double>] = []) {
+                details: String? = nil, markedRanges: [ClosedRange<Double>] = [],
+                markedRangeColors: [Color] = []) {
         self.currentTime = currentTime
         self.duration = duration
         self.bufferedUntil = bufferedUntil
@@ -30,6 +34,12 @@ public struct RAVEPlayerControlState: Equatable, Sendable {
         self.markers = markers
         self.details = details
         self.markedRanges = markedRanges
+        self.markedRangeColors = markedRangeColors
+    }
+
+    /// The colour the range at `index` is drawn in.
+    func markedRangeColor(at index: Int) -> Color {
+        index < markedRangeColors.count ? markedRangeColors[index] : .yellow
     }
 
     public var isSeekable: Bool { duration.isFinite && duration > 0 }
@@ -826,9 +836,9 @@ private struct PlayerTimelineContent: View, Equatable {
                 Capsule().fill(.secondary.opacity(0.25))
                     .frame(width: x(state.bufferedUntil), height: 3)
                 #if !os(visionOS)
-                ForEach(Array(state.markedRanges.enumerated()), id: \.offset) { _, range in
+                ForEach(Array(state.markedRanges.enumerated()), id: \.offset) { index, range in
                     Capsule()
-                        .fill(Color.yellow.opacity(0.75))
+                        .fill(state.markedRangeColor(at: index).opacity(0.75))
                         .frame(width: max(x(range.upperBound) - x(range.lowerBound), 3), height: 3)
                         .position(x: (x(range.lowerBound) + x(range.upperBound)) / 2,
                                   y: geometry.size.height / 2 + Self.markedRangeOffset)
@@ -857,9 +867,9 @@ private struct PlayerTimelineContent: View, Equatable {
             let width = geometry.size.width
             let x = { (time: Double) in width * state.clampedTime(time) / state.duration }
             ZStack(alignment: .bottomLeading) {
-                ForEach(Array(state.markedRanges.enumerated()), id: \.offset) { _, range in
+                ForEach(Array(state.markedRanges.enumerated()), id: \.offset) { index, range in
                     Rectangle()
-                        .fill(Color.yellow.opacity(0.85))
+                        .fill(state.markedRangeColor(at: index).opacity(0.85))
                         .frame(width: max(x(range.upperBound) - x(range.lowerBound), 3), height: 4)
                         .offset(x: x(range.lowerBound), y: -5)
                 }
